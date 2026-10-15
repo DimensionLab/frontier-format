@@ -31,533 +31,6 @@ app.add_typer(versions_app, name="versions")
 console = joblog.console("frontier_data")
 
 
-@app.command("data-adapters")
-def data_adapters_command(
-    json_output: Annotated[
-        bool, typer.Option("--json", help="Machine-readable capabilities")
-    ] = False,
-) -> None:
-    """List installed data engines on this executor without loading their native libraries."""
-    from frontier_plugins.data_adapters import catalog
-
-    rows = catalog()
-    if json_output:
-        typer.echo(json.dumps({"adapters": rows, "scope": "current executor"}, indent=2))
-        return
-    if not rows:
-        typer.echo("No data adapters installed in this executor's Python environment.")
-        return
-    table = Table("Adapter", "Stages", "Devices", "Availability")
-    for row in rows:
-        capabilities = row.get("capabilities", {})
-        table.add_row(
-            f"{row['plugin'] or 'unknown'}/{row['adapter']}",
-            ", ".join(capabilities.get("stages", [])),
-            ", ".join(capabilities.get("devices", [])),
-            "Installed; runtime untested" if row["available"] else "; ".join(row["problems"]),
-        )
-    console.print(table)
-    typer.echo("Use query-field for a Frontier dataset or query-array for a source array.")
-
-
-def _adapter_id(value: str) -> tuple[str, str]:
-    parts = value.split("/")
-    if len(parts) != 2 or not all(parts):
-        raise ValueError("Use plugin/adapter from frontier-data data-adapters")
-    return parts[0], parts[1]
-
-
-@app.command("query-array")
-def query_array(
-    store: Path,
-    array_path: str,
-    adapter: Annotated[str, typer.Option(help="Installed read adapter, e.g. frontier-data/hdf5")],
-    dimension: Annotated[list[str], typer.Option(help="One name per axis, in storage order")],
-    units: Annotated[str, typer.Option(help="Declared field units, e.g. Pa or m/s")],
-    association: Annotated[str, typer.Option(help="Declared association, e.g. node or cell")],
-    select: Annotated[list[str] | None, typer.Option(help="Named index/slice")] = None,
-    budget_mib: Annotated[int, typer.Option(min=1)] = 128,
-    max_output_mib: Annotated[int, typer.Option(min=1)] = 1024,
-    out: Annotated[Path | None, typer.Option(help="Write .npy; omit to inspect read costs")] = None,
-) -> None:
-    """Select an immutable local source array before importing a complete dataset.
-
-    Supply dimensions, units and association from the source's scientific schema.
-    These declarations are recorded, not inferred or converted. Keep the source
-    unchanged while reading. This command does not create a snapshot.
-    """
-    from frontier_data.query import ArrayFieldReader, parse_selectors
-
-    try:
-        plugin, name = _adapter_id(adapter)
-        source = {"store": str(store.resolve()), "array_path": array_path}
-        with ArrayFieldReader.from_plugin(
-            plugin, name, source, dimensions=tuple(dimension), units=units,
-            association=association, buffer_bytes=budget_mib << 20,
-        ) as reader:
-            _query_field_output(
-                reader, parse_selectors(select or []), None, array_path, adapter,
-                out, max_output_mib,
-                {"kind": "local-array", **source, "adapter": reader.adapter_info,
-                 "scientific_metadata": "caller-declared; not inferred or converted"},
-            )
-    except (
-        ValueError, KeyError, OSError, ImportError, MemoryError, TypeError, RuntimeError
-    ) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-
-@app.command("catalog-build")
-def catalog_build(dataset: Path, out: Path) -> None:
-    """Create an indexed metadata snapshot of a dataset that is not being modified."""
-    import sqlite3
-    from dataclasses import asdict
-
-    from frontier_data.catalog import index_dataset
-
-    try:
-        receipt = index_dataset(dataset, out)
-        typer.echo(json.dumps(asdict(receipt), default=str))
-    except (ValueError, OSError, sqlite3.Error) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-
-@app.command("catalog-inspect")
-def catalog_inspect(
-    catalog: Path,
-    sample: str | None = None,
-    start: Annotated[int, typer.Option(min=0)] = 0,
-    limit: Annotated[int, typer.Option(min=1, max=4096)] = 20,
-    verify: bool = False,
-) -> None:
-    """Browse indexed sample metadata; --verify explicitly checks every record."""
-    import sqlite3
-
-    from frontier_data.catalog import inspect_catalog
-
-    try:
-        typer.echo(
-            json.dumps(
-                inspect_catalog(catalog, sample=sample, start=start, limit=limit, verify=verify)
-            )
-        )
-    except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-
-@app.command("query-field")
-def query_field(
-    dataset: Path,
-    sample: str,
-    field: str,
-    select: Annotated[
-        list[str] | None, typer.Option(help="Named index/slice, e.g. time=10 x=20:80")
-    ] = None,
-    engine: str = "zarr-python",
-    adapter: Annotated[
-        str | None, typer.Option(help="Installed plugin/adapter; list choices with data-adapters")
-    ] = None,
-    read_strategy: Annotated[
-        str, typer.Option(help="native, dense, parallel or bulk; choose with benchmark-field")
-    ] = "native",
-    gather_workers: Annotated[
-        int, typer.Option(min=1, max=256, help="Maximum inner workers for parallel gathering")
-    ] = 4,
-    location: Annotated[
-        str | None, typer.Option(help="Scientific location: point, cell, grid or global")
-    ] = None,
-    lod: Annotated[int, typer.Option(min=0, help="Stored level of detail; 0 is finest")] = 0,
-    budget_mib: Annotated[int, typer.Option(min=1)] = 128,
-    profile: Annotated[
-        Path | None, typer.Option(help="Completed tune-field report for this field and region")
-    ] = None,
-    range_policy: Annotated[
-        Path | None, typer.Option(help="Zarr range policy JSON; per-batch fetch limits")
-    ] = None,
-    plan_workers: Annotated[
-        int | None, typer.Option(min=1, help="Plan up to this many concurrent readers")
-    ] = None,
-    total_read_budget_mib: Annotated[
-        int | None, typer.Option(min=1, help="Aggregate read buffers for the concurrency plan")
-    ] = None,
-    max_output_mib: Annotated[
-        int, typer.Option(min=1, help="Maximum exported array size; read buffers remain bounded")
-    ] = 1024,
-    out: Annotated[
-        Path | None, typer.Option(help="Write .npy; omit to inspect read costs only")
-    ] = None,
-) -> None:
-    """Inspect or read a field region without loading a whole simulation."""
-    from dataclasses import asdict
-
-    from arrayroute.ranges import RangePolicy
-    from arrayroute.session import LocalReadSession
-    from frontier_data.dataset import Dataset
-    from frontier_data.query import FieldReader, parse_selectors
-
-    try:
-        if profile is not None:
-            from frontier_data.tuning import profiled_field
-
-            if (adapter is not None or engine != 'zarr-python'
-                    or read_strategy != 'native' or gather_workers != 4
-                    or budget_mib != 128 or range_policy is not None or plan_workers is not None
-                    or total_read_budget_mib is not None):
-                raise ValueError('Use --profile without manual reader settings or buffer limits')
-            selectors = parse_selectors(select or [])
-            reader, receipt = profiled_field(profile, dataset, sample, field, selectors,
-                                             location=location, lod=lod)
-            _query_field_output(reader, selectors, sample, field, reader.engine,
-                out, max_output_mib, {'kind': 'dataset', 'path': str(dataset.resolve()),
-                    'location': reader.location, 'lod': reader.lod, 'profile': receipt})
-            return
-        selected_adapter = None
-        if adapter is not None:
-            selected_adapter = _adapter_id(adapter)
-            if (engine != "zarr-python" or range_policy is not None
-                    or read_strategy != "native" or gather_workers != 4):
-                raise ValueError("Use --adapter without built-in engine, range or gather settings")
-        policy = None
-        if range_policy is not None:
-            with range_policy.open('rb') as handle:
-                raw = handle.read(65537)
-            if len(raw) > 65536:
-                raise ValueError('Range policy JSON must be at most 64 KiB')
-            document = json.loads(raw)
-            if not isinstance(document, dict):
-                raise ValueError('Range policy must be a JSON object')
-            try:
-                policy = RangePolicy(**document)
-            except TypeError as exc:
-                raise ValueError(f'Invalid range policy: {exc}') from exc
-        selected_sample = Dataset(dataset).sample(sample)
-        reader = FieldReader(
-            selected_sample,
-            field,
-            location=location,
-            lod=lod,
-            buffer_bytes=budget_mib << 20,
-            adapter=selected_adapter,
-            session=None if selected_adapter else LocalReadSession(
-                                     engine, buffer_bytes=budget_mib << 20,
-                                     range_policy=policy, read_strategy=read_strategy,
-                                     gather_workers=gather_workers),
-        )
-        _query_field_output(
-            reader,
-            parse_selectors(select or []),
-            sample,
-            field,
-            reader.engine,
-            out,
-            max_output_mib,
-            {
-                "kind": "dataset",
-                "path": str(dataset.resolve()),
-                "location": reader.location,
-                "lod": reader.lod,
-                "adapter": reader.adapter_info,
-                "range_policy": asdict(policy) if policy is not None else None,
-                "read_strategy": read_strategy,
-                "gather_workers": gather_workers if read_strategy in {"parallel", "bulk"} else None,
-            },
-            plan_workers=plan_workers,
-            total_read_budget_mib=total_read_budget_mib,
-        )
-    except (
-        ValueError, KeyError, OSError, ImportError, MemoryError, TypeError, RuntimeError
-    ) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-
-@app.command('tune-field')
-def tune_field_command(
-    dataset: Path, sample: str, field: str,
-    vary: Annotated[str, typer.Option(help='Dimension whose representative regions are measured')],
-    select: Annotated[
-        list[str] | None, typer.Option(help='Fixed region on other dimensions')
-    ] = None,
-    engine: Annotated[
-        list[str] | None, typer.Option(help='Engines to compare; default: all three')
-    ] = None,
-    count: Annotated[int, typer.Option(min=1, max=4096)] = 8,
-    workers: Annotated[list[int] | None, typer.Option(min=1, max=256)] = None,
-    gather_workers: Annotated[int, typer.Option(min=1, max=256)] = 8,
-    native_threads: Annotated[int, typer.Option(min=1, max=256)] = 8,
-    location: str | None = None, lod: Annotated[int, typer.Option(min=0)] = 0,
-    total_read_budget_mib: Annotated[int, typer.Option(min=1)] = 128,
-    max_output_mib: Annotated[int, typer.Option(min=1)] = 1024,
-    repeats: Annotated[int, typer.Option(min=1, max=100)] = 3,
-    time_budget_s: Annotated[float, typer.Option(min=0.001)] = 60,
-    out: Annotated[
-        Path | None, typer.Option(help='Save JSON report without replacing a file')
-    ] = None,
-) -> None:
-    """Compare exact reads and save a recommendation reusable with query-field --profile."""
-    import os
-
-    from arrayroute.settings import ReadSettings
-    from frontier_data.query import parse_selectors
-    from frontier_data.tuning import save_report, tune_field
-
-    try:
-        if out is not None and os.path.lexists(out):
-            raise FileExistsError(out)
-        engines = engine or ['zarr-python', 'zarrista', 'tensorstore']
-        if len(set(engines)) != len(engines):
-            raise ValueError('Choose each engine only once')
-        settings = []
-        for name in engines:
-            for strategy in (['native', 'dense', 'parallel', 'bulk'] if name == 'zarrista'
-                             else ['native']):
-                settings.append(ReadSettings(name, strategy,
-                    gather_workers if strategy in {'parallel', 'bulk'} else 4,
-                    native_threads if name == 'tensorstore' else 1))
-        report = tune_field(dataset, sample, field, vary=vary, fixed=parse_selectors(select or []),
-            settings=settings, count=count, worker_counts=workers or [1, 2, 4],
-            total_buffer_bytes=total_read_budget_mib << 20, max_output_bytes=max_output_mib << 20,
-            repeats=repeats, time_budget_seconds=time_budget_s, location=location, lod=lod)
-        if out is not None:
-            save_report(out, report)
-        typer.echo(json.dumps(report, indent=2))
-    except (ValueError, KeyError, OSError, ImportError, MemoryError, TypeError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-
-@app.command("benchmark-field")
-def benchmark_field(
-    dataset: Path,
-    sample: str,
-    field: str,
-    vary: Annotated[str, typer.Option(help="Dimension to sample, e.g. time or x")],
-    select: Annotated[
-        list[str] | None, typer.Option(help="Fixed region on other dimensions")
-    ] = None,
-    count: Annotated[int, typer.Option(min=1, max=4096)] = 8,
-    workers: Annotated[list[int] | None, typer.Option(min=1, max=256)] = None,
-    engine: str = "zarr-python",
-    read_strategy: Annotated[
-        str, typer.Option(help="native, dense, parallel or bulk; compare on your selected regions")
-    ] = "native",
-    gather_workers: Annotated[
-        int, typer.Option(min=1, max=256, help="Maximum inner workers for parallel gathering")
-    ] = 4,
-    location: str | None = None,
-    lod: Annotated[int, typer.Option(min=0)] = 0,
-    total_read_budget_mib: Annotated[int, typer.Option(min=1)] = 128,
-    max_output_mib: Annotated[
-        int, typer.Option(min=1, help="All passes, decoded output cap")
-    ] = 1024,
-    repeats: Annotated[int, typer.Option(min=1, max=100)] = 3,
-    time_budget_s: Annotated[
-        float, typer.Option(min=0.001, help="Stops new reads; an active native read must finish")
-    ] = 60,
-) -> None:
-    """Measure verified reads on your unchanged dataset; report settings without applying them."""
-    import hashlib
-
-    from arrayroute.probe import probe_reads
-    from arrayroute.session import LocalReadSession
-    from frontier_data.arrays import Sample
-    from frontier_data.dataset import Dataset
-    from frontier_data.query import FieldReader, parse_selectors
-
-    try:
-        directory = Dataset(dataset).sample_dir(sample)
-        meta_path = directory / "meta.json"
-        metadata_hash = hashlib.sha256(meta_path.read_bytes()).hexdigest()
-
-        def open_field(budget):
-            return FieldReader(
-                Sample.open(directory, sample_id=sample), field, location=location, lod=lod,
-                session=LocalReadSession(engine, buffer_bytes=budget, tensorstore_threads=1,
-                                         read_strategy=read_strategy,
-                                         gather_workers=gather_workers),
-            )
-
-        prototype = open_field(total_read_budget_mib << 20)
-        fixed = parse_selectors(select or [])
-        if vary not in prototype.dimensions or vary in fixed:
-            raise ValueError(f"Choose --vary from {prototype.dimensions}, outside --select")
-        length = prototype.reader.backend.spec.shape[prototype.dimensions.index(vary)]
-        count = min(count, length)
-        indices = [i * (length - 1) // (count - 1) if count > 1 else 0 for i in range(count)]
-        regions = [prototype.selection({**fixed, vary: i}) for i in indices]
-        result = probe_reads(
-            lambda budget: open_field(budget).reader, regions,
-            worker_counts=workers or [1, 2, 4], total_buffer_bytes=total_read_budget_mib << 20,
-            max_output_bytes=max_output_mib << 20, time_budget_seconds=time_budget_s,
-            repeats=repeats,
-        )
-        if hashlib.sha256(meta_path.read_bytes()).hexdigest() != metadata_hash:
-            raise ValueError("Sample metadata changed during the pilot")
-        result.update(
-            dataset=str(dataset.resolve()), sample=sample, field=field, engine=engine,
-            read_strategy=read_strategy,
-            gather_workers=gather_workers if read_strategy in {"parallel", "bulk"} else None,
-            units=prototype.units, association=prototype.association,
-            varied_dimension=vary, selected_indices=indices, metadata_sha256=metadata_hash,
-            fixed_region={key: str(value) for key, value in fixed.items()},
-            native_thread_policy="TensorStore: one thread in each native pool per reader; "
-                                 "other engines use defaults",
-        )
-        typer.echo(json.dumps(result, indent=2))
-    except (ValueError, KeyError, IndexError, OSError, ImportError, MemoryError, TypeError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-
-def _query_field_output(
-    reader, selectors, sample, field, engine, out, max_output_mib, source,
-    *, plan_workers=None, total_read_budget_mib=None,
-):
-    from dataclasses import asdict
-
-    from arrayroute import ReadStats
-    from arrayroute.export import save_npy
-
-    if (plan_workers is None) != (total_read_budget_mib is None):
-        raise ValueError("Provide both --plan-workers and --total-read-budget-mib")
-    with reader:
-        result = {
-            **reader.describe(selectors),
-            "sample": sample,
-            "field": field,
-            "engine": engine,
-            "source": source,
-        }
-        if plan_workers is not None and total_read_budget_mib is not None:
-            result["concurrency"] = asdict(reader.plan_concurrency(
-                selectors, total_buffer_bytes=total_read_budget_mib << 20, max_workers=plan_workers,
-            ))
-        if out is not None:
-            stats = ReadStats()
-            save_npy(
-                reader.reader,
-                reader.selection(selectors),
-                out,
-                max_output_bytes=max_output_mib << 20,
-                stats=stats,
-            )
-            result["read"] = asdict(stats)
-        typer.echo(json.dumps(result, indent=2))
-
-
-@app.command("query-snapshot")
-def query_snapshot(
-    repository: Path,
-    array_path: str,
-    snapshot_id: str | None = None,
-    branch: str | None = None,
-    retention_token: Annotated[
-        str | None, typer.Option(help="Verify this existing consumer reference before reading")
-    ] = None,
-    retention_purpose: str = "reader",
-    select: Annotated[list[str] | None, typer.Option(help="Named index/slice")] = None,
-    budget_mib: Annotated[int, typer.Option(min=1)] = 128,
-    plan_workers: Annotated[
-        int | None, typer.Option(min=1, help="Plan up to this many concurrent readers")
-    ] = None,
-    total_read_budget_mib: Annotated[
-        int | None, typer.Option(min=1, help="Aggregate read buffers for the concurrency plan")
-    ] = None,
-    max_output_mib: Annotated[int, typer.Option(min=1)] = 1024,
-    out: Annotated[
-        Path | None, typer.Option(help="Write .npy; omit for metadata and read costs")
-    ] = None,
-) -> None:
-    """Pin an Icechunk field revision and inspect or export a scientific region."""
-    if (snapshot_id is None) == (branch is None):
-        raise typer.BadParameter("Choose exactly one of --snapshot-id or --branch")
-    try:
-        import icechunk as ic
-    except ImportError as exc:
-        raise typer.BadParameter(
-            "Use Python 3.12+ and install frontier-data[snapshots] to read revisions"
-        ) from exc
-    from arrayroute.retention import RetentionPin
-    from arrayroute.snapshot import FilesystemRepository, Snapshot, SnapshotReadSession
-    from frontier_data.query import SnapshotFieldReader, parse_selectors
-
-    try:
-        location = FilesystemRepository(str(repository))
-        pinned = (
-            Snapshot(location, snapshot_id)
-            if snapshot_id is not None
-            else Snapshot.resolve(location, branch=branch or "main")
-        )
-        reader = SnapshotFieldReader(
-            SnapshotReadSession(pinned, buffer_bytes=budget_mib << 20),
-            array_path,
-            retention=(
-                RetentionPin(pinned, retention_token, retention_purpose)
-                if retention_token is not None
-                else None
-            ),
-        )
-        _query_field_output(
-            reader,
-            parse_selectors(select or []),
-            None,
-            array_path,
-            "icechunk",
-            out,
-            max_output_mib,
-            {"kind": "snapshot", "repository": str(repository.resolve()), "array_path": array_path},
-            plan_workers=plan_workers,
-            total_read_budget_mib=total_read_budget_mib,
-        )
-    except (ValueError, KeyError, OSError, MemoryError, ic.IcechunkError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-
-@app.command("compare-field")
-def compare_field(
-    reference: Path,
-    candidate: Path,
-    sample: str,
-    field: str,
-    tolerance: Annotated[float, typer.Option(help="Absolute tolerance in the stored field units")],
-    select: Annotated[list[str] | None, typer.Option(help="Named index/slice")] = None,
-    candidate_sample: str | None = None,
-    engine: str = "zarr-python",
-    budget_mib: Annotated[int, typer.Option(min=1)] = 128,
-) -> None:
-    """Measure error between explicitly paired fields with the same geometry/index space."""
-    from dataclasses import asdict
-
-    from frontier_data.dataset import Dataset
-    from frontier_data.query import FieldReader, compare_fields, parse_selectors
-
-    try:
-        expected = FieldReader(
-            Dataset(reference).sample(sample), field, engine=engine, buffer_bytes=budget_mib << 20
-        )
-        actual = FieldReader(
-            Dataset(candidate).sample(candidate_sample or sample),
-            field,
-            engine=engine,
-            buffer_bytes=budget_mib << 20,
-        )
-        result = compare_fields(
-            expected, actual, parse_selectors(select or []), absolute_tolerance=tolerance
-        )
-        typer.echo(
-            json.dumps(
-                {
-                    "field": field,
-                    "units": expected.units,
-                    "association": expected.association,
-                    "assessment": {**asdict(result), "passed": result.passed},
-                },
-                indent=2,
-            )
-        )
-        if not result.passed:
-            raise typer.Exit(1)
-    except (ValueError, KeyError, OSError, ImportError, MemoryError, ArithmeticError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-
 def _setup_logging(verbose: bool) -> None:
     joblog.setup(verbose)
     logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
@@ -706,10 +179,6 @@ def ingest_the_well_cmd(
     raw_dir: Annotated[Path | None, typer.Option(help="Raw download cache")] = None,
     time_stride: Annotated[int, typer.Option(help="Keep every n-th step")] = 1,
     max_steps: Annotated[int | None, typer.Option(help="Keep at most this many steps")] = None,
-    read_buffer_mib: Annotated[int, typer.Option(min=1, help="ArrayRoute temporary read MiB")] = 32,
-    materialization_mib: Annotated[
-        int, typer.Option(min=1, help="Per-block source/output conversion allowance in MiB")
-    ] = 512,
     max_gb: Annotated[
         float | None, typer.Option(help="Stop downloading after this many GB")
     ] = None,
@@ -736,8 +205,6 @@ def ingest_the_well_cmd(
         raw_dir=raw_dir,
         time_stride=time_stride,
         max_steps=max_steps,
-        read_buffer_bytes=read_buffer_mib << 20,
-        materialization_bytes=materialization_mib << 20,
         max_bytes=max_gb * 1e9 if max_gb else None,
         fields=[f.strip() for f in fields.split(",")] if fields else None,
         quality=quality,
@@ -793,70 +260,17 @@ def ingest_meshgraphnets_cmd(
 def inspect_cmd(
     dataset: Annotated[Path, typer.Argument(help="Dataset directory")],
     sample: Annotated[str | None, typer.Option(help="Print meta.json of this sample")] = None,
-    offset: Annotated[int, typer.Option(min=0, help="First sample in the manifest to show")] = 0,
-    limit: Annotated[int, typer.Option(min=1, max=1000, help="Maximum samples to show")] = 20,
-    measure_storage: Annotated[
-        bool, typer.Option("--measure-storage", help="Walk all stored files to measure their size")
-    ] = False,
-    as_json: Annotated[
-        bool, typer.Option("--json", help="Structured metadata and sample page")
-    ] = False,
 ) -> None:
-    """Inspect catalog metadata without scanning simulation payloads."""
+    """Print the manifest summary, splits and a table of samples"""
     from frontier_data.dataset import Dataset
 
-    if sample is not None and offset:
-        raise typer.BadParameter("Choose a sample or a page offset, not both")
-    try:
-        ds = Dataset(dataset)
-        entries = (
-            [ds.entry(sample)]
-            if sample is not None
-            else ds.manifest.samples[offset : offset + limit]
-        )
-        detail = ds.meta(sample).model_dump() if sample is not None else None
-        size = ds.size_bytes() if measure_storage else None
-    except (ValueError, KeyError, OSError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
+    ds = Dataset(dataset)
     m = ds.manifest
-    end = min(offset + len(entries), len(m.samples))
-    next_offset = end if sample is None and end < len(m.samples) else None
-    if as_json:
-        typer.echo(
-            json.dumps(
-                {
-                    "name": m.name,
-                    "format": m.format,
-                    "version": m.version,
-                    "minor": m.minor,
-                    "sample_kind": m.sample_kind,
-                    "temporal": m.temporal,
-                    "domain": m.domain,
-                    "total_samples": len(m.samples),
-                    "storage_bytes": size,
-                    "storage_measured": measure_storage,
-                    "quality_report": m.quality,
-                    "fields": [field.model_dump() for field in m.fields],
-                    "time": m.time.model_dump() if m.time is not None else None,
-                    "splits": {name: len(ids) for name, ids in m.splits.items()},
-                    "page": {
-                        "offset": offset if sample is None else None,
-                        "limit": limit,
-                        "next_offset": next_offset,
-                    },
-                    "samples": [entry.model_dump() for entry in entries],
-                    "sample_metadata": detail,
-                },
-                indent=2,
-            )
-        )
-        return
+    size = ds.size_bytes()
     console.print(f"[bold]{m.name}[/] ({m.format} v{m.version}) at {ds.root}")
-    console.print(f"samples: {len(m.samples)}  fields: {[f.name for f in m.fields]}")
     console.print(
-        f"storage: {size / 1e6:.1f} MB (measured)"
-        if size is not None
-        else "storage: not scanned; use --measure-storage for a full file inventory"
+        f"samples: {len(m.samples)}  size: {size / 1e6:.1f} MB  "
+        f"fields: {[f.name for f in m.fields]}"
     )
     console.print(f"geometry params: {m.geometry_params}")
     if m.splits:
@@ -867,17 +281,9 @@ def inspect_cmd(
         if m.split_families:
             console.print(f"split families: {list(m.split_families)}")
     if m.quality:
-        console.print("quality report:", m.quality, markup=False)
-    title = (
-        f"sample {sample}"
-        if sample is not None
-        else (
-            f"samples {offset + 1}–{end} of {len(m.samples)}"
-            if entries
-            else "no samples in this page"
-        )
-    )
-    table = Table(title=title)
+        rep = json.loads((ds.root / m.quality).read_text())
+        console.print(f"quality: {rep['summary']}")
+    table = Table(title="samples")
     if m.minor >= 1 and (m.temporal == "transient" or m.sample_kind != "surface"):
         console.print(
             f"kind: {m.sample_kind}  temporal: {m.temporal}  domain: {m.domain}  "
@@ -890,7 +296,7 @@ def inspect_cmd(
             )
         for col in ("id", "kind", "steps", "points", "cells", "shape", "parameters"):
             table.add_column(col, justify="left" if col in ("id", "parameters") else "right")
-        for s in entries:
+        for s in m.samples:
             table.add_row(
                 s.id,
                 s.sample_kind,
@@ -903,7 +309,7 @@ def inspect_cmd(
     else:
         for col in ("id", "points", "faces", "lods", "cd", "cl", "slant"):
             table.add_column(col, justify="right" if col != "id" else "left")
-        for s in entries:
+        for s in m.samples:
             table.add_row(
                 s.id,
                 str(s.n_points),
@@ -914,10 +320,8 @@ def inspect_cmd(
                 f"{s.geometry_params.get('slant-angle-degrees', float('nan')):.1f}",
             )
     console.print(table)
-    if next_offset is not None:
-        console.print(f"Next page: --offset {next_offset} --limit {limit}")
-    if detail is not None:
-        console.print_json(json.dumps(detail, default=str))
+    if sample:
+        console.print_json(json.dumps(ds.meta(sample).model_dump(), default=str))
 
 
 @app.command("validate")
@@ -970,51 +374,15 @@ def synth_cmd(
 def quality_cmd(
     dataset: Annotated[Path, typer.Argument(help="Dataset directory")],
     html: Annotated[bool, typer.Option(help="Write report.html too")] = True,
-    engine: Annotated[
-        str, typer.Option(help="ArrayRoute engine: zarr-python, tensorstore, zarrista")
-    ] = "zarr-python",
-    read_buffer_mib: Annotated[
-        int, typer.Option(min=1, help="Read allowance in MiB; numerical scratch is additional")
-    ] = 128,
-    statistics_workspace_mib: Annotated[
-        int, typer.Option(min=4, help="Exact-statistics scratch per worker in MiB")
-    ] = 32,
-    native_threads: Annotated[
-        int, typer.Option(min=1, max=256, help="TensorStore native threads")
-    ] = 8,
-    cache_mib: Annotated[
-        int,
-        typer.Option(min=0, help="TensorStore cache soft limit in MiB, additional to read buffers"),
-    ] = 0,
-    immutable_inputs: Annotated[
-        bool,
-        typer.Option(
-            help="Assert inputs stay unchanged; allows TensorStore to skip freshness checks"
-        ),
-    ] = False,
 ) -> None:
-    """Run quality checks and write quality/report.json and report.html."""
-    from arrayroute.settings import ReadSettings
+    """Run quality checks and write quality/report.json and report.html"""
     from frontier_data.dataset import Dataset
     from frontier_data.quality import run_quality
 
     _setup_logging(False)
-    try:
-        settings = ReadSettings(
-            engine=engine,
-            tensorstore_threads=native_threads,
-            tensorstore_cache_bytes=cache_mib << 20,
-            immutable=immutable_inputs,
-        )
-    except (ValueError, TypeError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
     ds = Dataset(dataset)
     rep = run_quality(
-        ds,
-        write_html=html,
-        progress=lambda msg, d, t: console.print(f"  [{d}/{t}] {msg}"),
-        session=settings.session(read_buffer_mib << 20),
-        statistics_workspace_bytes=statistics_workspace_mib << 20,
+        ds, write_html=html, progress=lambda msg, d, t: console.print(f"  [{d}/{t}] {msg}")
     )
     s = rep["summary"]
     colour = {"pass": "green", "warn": "yellow", "fail": "red"}[s["status"]]

@@ -17,7 +17,7 @@ One zarr v3 store per sample, named by kind (``docs/spec/dataset-format.md`` sec
 
 Every writer takes steady or transient arrays. Passing ``times`` (``(T,)``) makes the sample
 transient: every array in ``fields`` / ``cell_fields`` then has time as its first axis and is
-chunked along time (grid layouts pack small frames automatically), ``times`` is float64 at the
+chunked ``steps_per_chunk`` (default one) steps per chunk, ``times`` is stored as float64 at the
 group root and each array carries a ``dims`` attribute such as ``["time","point","component"]``.
 Inputs without a time axis (geometry masks, material maps, node types) go in ``static``.
 A moving mesh passes ``points_t (T,N,D)`` next to the reference ``points``.
@@ -26,23 +26,14 @@ A moving mesh passes ``points_t (T,N,D)`` next to the reference ``points``.
 from __future__ import annotations
 
 import json
-import math
-import operator
 import shutil
 import time as _time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
-from dataclasses import replace
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from arrayroute.layout import ALGORITHM as GRID_LAYOUT_ALGORITHM
-from arrayroute.layout import GridLayoutPolicy
-from arrayroute.reader import ArrayReader, ReadStats
-from arrayroute.session import LocalReadSession
-from arrayroute.transfer import BlockArray, copy_blocks
 from frontier_data.dataset import (
     CHUNK_ROWS,
     FORMAT_MINOR,
@@ -55,7 +46,6 @@ from frontier_data.dataset import (
     SampleEntry,
     SampleMeta,
     TimeInfo,
-    _compressors,
     _write_array,
     _write_mesh_group,
     fields_of,
@@ -199,10 +189,7 @@ def _put(group: Any, name: str, data: np.ndarray, dims: list[str], steps_per_chu
 
 
 def _static_dims(
-    name: str,
-    a: np.ndarray | BlockArray,
-    sizes: Mapping[str, int],
-    grid_shape: tuple[int, ...] | None,
+    name: str, a: np.ndarray, sizes: Mapping[str, int], grid_shape: tuple[int, ...] | None
 ) -> list[str]:
     if grid_shape is not None:
         nd = len(grid_shape)
@@ -293,13 +280,7 @@ def _root_attrs(root: Any, kind: str, times: np.ndarray | None, extra: Mapping[s
         }
     )
     if times is not None:
-        arr = root.create_array(
-            "times",
-            shape=times.shape,
-            dtype=np.float64,
-            chunks=times.shape,
-            chunk_key_encoding={"name": "default", "configuration": {"separator": "."}},
-        )
+        arr = root.create_array("times", shape=times.shape, dtype=np.float64, chunks=times.shape)
         arr[...] = times
         arr.attrs["dims"] = ["time"]
 
@@ -634,79 +615,18 @@ def write_points_sample(
     )
 
 
-def _write_grid_array(
-    group: Any,
-    name: str,
-    source: BlockArray,
-    *,
-    dims: list[str],
-    spatial_axes: tuple[int, ...],
-    time_axis: int | None,
-    steps_per_chunk: int | None,
-    policy: GridLayoutPolicy | None,
-    buffer_bytes: int,
-    dtype: Any = np.float32,
-    cancelled: Callable[[], bool] | None = None,
-) -> None:
-    target = np.dtype(dtype)
-    budget = operator.index(buffer_bytes)
-    allowance = budget * target.itemsize // (source.dtype.itemsize + target.itemsize)
-    if allowance < target.itemsize:
-        raise MemoryError("Grid write buffer cannot hold one source and destination element")
-    policy = policy or GridLayoutPolicy()
-    policy = replace(
-        policy,
-        chunk_bytes=min(policy.chunk_bytes, allowance),
-        shard_bytes=min(policy.shard_bytes, allowance),
-    )
-    layout = policy.plan(
-        source.shape,
-        itemsize=target.itemsize,
-        spatial_axes=spatial_axes,
-        time_axis=time_axis,
-        steps_per_chunk=steps_per_chunk,
-    )
-    sub, leaf = _leaf(group, name)
-    arr = sub.create_array(
-        leaf,
-        shape=source.shape,
-        dtype=target,
-        chunks=layout.chunks,
-        shards=layout.shards,
-        compressors=_compressors(),
-        chunk_key_encoding={"name": "default", "configuration": {"separator": "."}},
-    )
-    copy_blocks(
-        source,
-        lambda region, value: arr.__setitem__(region, value),
-        block_shape=layout.shards or layout.chunks,
-        dtype=target,
-        buffer_bytes=budget,
-        cancelled=cancelled,
-    )
-    arr.attrs["dims"] = dims
-    arr.attrs["storage_layout"] = {
-        "algorithm": GRID_LAYOUT_ALGORITHM,
-        "requested_steps_per_chunk": steps_per_chunk,
-        "max_auto_time_steps": policy.max_time_steps,
-        "chunk_bytes_limit": policy.chunk_bytes,
-        "shard_bytes_limit": policy.shard_bytes,
-    }
-
-
 def write_grid_sample(
     root: str | Path,
     sample_id: str,
     *,
-    fields: Mapping[str, np.ndarray | BlockArray],
+    fields: Mapping[str, np.ndarray],
     times: np.ndarray | Sequence[float] | None = None,
     spacing: Sequence[float] | None = None,
     origin: Sequence[float] | None = None,
     coords: Mapping[str, np.ndarray] | None = None,
     boundary_conditions: Mapping[str, Any] | None = None,
-    static: Mapping[str, np.ndarray | BlockArray] | None = None,
+    static: ArrayMap = None,
     signals: ArrayMap = None,
-    static_dtypes: Mapping[str, Any] | None = None,
     location: str = "node",
     ndim: int | None = None,
     meta: MetaLike = None,
@@ -716,11 +636,8 @@ def write_grid_sample(
     time_units: str = "s",
     field_units: Mapping[str, str] | None = None,
     dims: Mapping[str, Sequence[str]] | None = None,
-    steps_per_chunk: int | None = None,
-    storage_layout: GridLayoutPolicy | None = None,
+    steps_per_chunk: int = 1,
     attrs: Mapping[str, Any] | None = None,
-    write_buffer_bytes: int = 64 << 20,
-    cancelled: Callable[[], bool] | None = None,
 ) -> SampleEntry:
     """Write a regular-grid sample to ``samples/<id>/grid.zarr``.
 
@@ -732,17 +649,6 @@ def write_grid_sample(
     ``{"x": "periodic", "y": ["wall", "open"]}``. ``location="cell"`` declares cell-centred
     values: ``coords`` are then the cell centres and the grid shape counts cells (root
     attribute ``location``). ``signals`` are global time series ``(T[, C])``.
-    Grid fields use bounded spatial chunks grouped into larger Zarr shards. Pass a
-    ``GridLayoutPolicy`` to tune the spatial edges and decoded-byte limits. The temporal
-    ``steps_per_chunk`` is an upper bound; byte limits take precedence. By default, small
-    full frames share chunks up to the chunk-byte limit and 4096 time steps. Large frames
-    retain one step per chunk. Pass ``steps_per_chunk=1`` for isolated frames. Existing stores
-    are not rewritten. Field values still follow the dataset's float32 writer contract.
-    Fields and static grid arrays may be borrowed ``BlockArray`` sources. Writes visit one
-    shard at a time; ``write_buffer_bytes`` bounds returned blocks plus dtype conversion.
-    Source scratch, coordinates/signals, Zarr codec buffers and OS caches are additional.
-    ``static_dtypes`` explicitly overrides stored static-array dtypes.
-    Use a dataset publication transaction to keep a failed sample private.
     """
     t0 = _time.perf_counter()
     root = Path(root)
@@ -753,9 +659,9 @@ def write_grid_sample(
     for hint in (spacing, origin, coords):
         if ndim is None and hint is not None:
             ndim = len(hint)
-    first = BlockArray.from_array(next(iter(fields.values())))
+    first = np.asarray(next(iter(fields.values())))
     if ndim is None:
-        ndim = len(first.shape) - lead - 1
+        ndim = first.ndim - lead - 1
     if ndim not in (1, 2, 3):
         raise ValueError(f"grids have 1 to 3 space axes, got {ndim}")
     shape = tuple(int(s) for s in first.shape[lead : lead + ndim])
@@ -765,28 +671,22 @@ def write_grid_sample(
     fgroup = store.create_group("fields")
     infos: list[FieldInfo] = []
     for name, arr in fields.items():
-        a = BlockArray.from_array(arr)
-        if a.dtype.kind not in "biuf":
-            raise ValueError(f"grid field {name!r} must contain real numeric values")
-        if len(a.shape) == lead + ndim:
-            a = a.with_component_axis()
-        if len(a.shape) != lead + ndim + 1 or tuple(a.shape[lead : lead + ndim]) != shape:
-            raise ValueError(f"grid field {name!r} has shape {a.shape}; expected grid {shape}+(C,)")
+        a = np.asarray(arr).astype(np.float32, copy=False)
+        if a.ndim == lead + ndim:
+            a = a[..., None]
+        if a.ndim != lead + ndim + 1 or tuple(a.shape[lead : lead + ndim]) != shape:
+            raise ValueError(
+                f"grid field {name!r} has shape {a.shape}; expected "
+                f"{('T',) if lead else ()}+{shape}+(C,)"
+            )
         if lead and tt is not None and a.shape[0] != tt.size:
             raise ValueError(f"grid field {name!r} has {a.shape[0]} steps, times has {tt.size}")
         d = (["time"] if lead else []) + axes + ["component"]
-        _write_grid_array(
-            fgroup,
-            name,
-            a,
-            dims=d,
-            spatial_axes=tuple(range(lead, lead + ndim)),
-            time_axis=0 if lead else None,
-            steps_per_chunk=steps_per_chunk,
-            policy=storage_layout,
-            buffer_bytes=write_buffer_bytes,
-            cancelled=cancelled,
-        )
+        if lead:
+            _put(fgroup, name, a, d, steps_per_chunk)
+        else:
+            sub, leaf = _leaf(fgroup, name)
+            _write_array(sub, leaf, a, dims=d, chunks=a.shape)
         infos.append(
             FieldInfo(
                 name=name,
@@ -817,43 +717,11 @@ def write_grid_sample(
             raise ValueError(f"coords[{ax!r}] has length {c.size}, grid axis has {n}")
         _write_array(cgroup, ax, c, dims=[ax], chunks=c.shape)
     infos += _write_signals(
-        store,
-        signals,
-        None if tt is None else int(tt.size),
-        1 if steps_per_chunk is None else steps_per_chunk,
-        field_units,
+        store, signals, None if tt is None else int(tt.size), steps_per_chunk, field_units
     )
     if location not in GRID_LOCATIONS:
         raise ValueError(f"grid location must be one of {GRID_LOCATIONS}, got {location!r}")
-    static_names = []
-    if static:
-        sg = store.create_group("static")
-        for name, value in static.items():
-            source = BlockArray.from_array(value)
-            sd = (
-                list(dims[name]) if dims and name in dims else _static_dims(name, source, {}, shape)
-            )
-            if "time" in sd or len(sd) != len(source.shape):
-                raise ValueError(f"Static grid array {name!r} has invalid dimensions")
-            dtype = (
-                np.float32
-                if source.dtype.kind == "f"
-                else (np.uint8 if source.dtype.kind == "b" else source.dtype)
-            )
-            _write_grid_array(
-                sg,
-                name,
-                source,
-                dims=sd,
-                spatial_axes=tuple(range(min(ndim, source.ndim))),
-                time_axis=None,
-                steps_per_chunk=1,
-                policy=storage_layout,
-                buffer_bytes=write_buffer_bytes,
-                dtype=(static_dtypes or {}).get(name, dtype),
-                cancelled=cancelled,
-            )
-            static_names.append(name)
+    static_names = _write_static(store, static, {}, dims, grid_shape=shape)
     _root_attrs(
         store,
         "grid",
@@ -1220,26 +1088,13 @@ def default_dims(location: str, ndim: int, transient: bool, kind: str) -> list[s
 
 class Sample:
     """Lazy view of one sample store. Arrays are only read when asked for, and
-    ``field(name, t=...)`` fetches just the chunks of the requested steps.
+    ``field(name, t=...)`` fetches just the chunks of the requested steps."""
 
-    Numerical reads use a worker-owned ArrayRoute session (128 MiB by default).
-    Read buffers and gathered outputs are admitted before payload reads; backend
-    caches, codec scratch, dtype conversions and consumer-retained arrays are separate.
-    Metadata must stay fixed while reading. Call refresh() after external writes.
-    Use spawn with native engines; a Sample and its session are not thread-safe.
-    """
-
-    def __init__(
-        self, sample_dir: Path, kind: str, group: Any, sample_id: str | None,
-        *, session: LocalReadSession | None = None,
-    ) -> None:
+    def __init__(self, sample_dir: Path, kind: str, group: Any, sample_id: str | None) -> None:
         self.dir = Path(sample_dir)
         self.kind = kind
-        self.group: Any = group
+        self.group = group
         self.id = sample_id or self.dir.name
-        self.read_session = session or LocalReadSession()
-        self._owns_session = session is None
-        self.read_stats = ReadStats()
         self._times: np.ndarray | None = None
         self._meta: SampleMeta | None = None
         self._store: Path | None = None
@@ -1248,10 +1103,7 @@ class Sample:
         self._dims: dict[tuple[str, str | None, int], list[str]] = {}
 
     @classmethod
-    def open(
-        cls, sample_dir: str | Path, sample_id: str | None = None,
-        *, session: LocalReadSession | None = None,
-    ) -> Sample:
+    def open(cls, sample_dir: str | Path, sample_id: str | None = None) -> Sample:
         import zarr
 
         sample_dir = Path(sample_dir)
@@ -1263,14 +1115,10 @@ class Sample:
                 f"found {names}"
             )
         kind, name = found[0]
-        return cls(sample_dir, kind, zarr.open_group(str(sample_dir / name), mode="r"),
-                   sample_id, session=session)
+        return cls(sample_dir, kind, zarr.open_group(str(sample_dir / name), mode="r"), sample_id)
 
     @classmethod
-    def open_store(
-        cls, store: str | Path, sample_id: str | None = None,
-        *, session: LocalReadSession | None = None,
-    ) -> Sample:
+    def open_store(cls, store: str | Path, sample_id: str | None = None) -> Sample:
         """Open a single zarr store whatever its file name (e.g. ``predictions/<sid>.zarr``);
         the kind comes from the root attribute ``format`` (``frontier-dataset/<kind>``)."""
         import zarr
@@ -1282,74 +1130,9 @@ class Sample:
         if kind not in STORE_NAMES:
             by_name = {v: k for k, v in STORE_NAMES.items()}
             kind = by_name.get(store.name, "grid" if "coords" in group else "mesh")
-        out = cls(store.parent, kind, group, sample_id or store.stem, session=session)
+        out = cls(store.parent, kind, group, sample_id or store.stem)
         out._store = store
         return out
-
-    def __getstate__(self) -> dict:
-        return {**vars(self), "_times": None, "_arrays": {}, "_dims": {},
-                "read_stats": ReadStats()}
-
-    def refresh(self, *, session: LocalReadSession | None = None) -> None:
-        """Reopen after writes finish. Borrowed sessions require a fresh replacement.
-
-        The caller owns shared contexts: after changing immutable inputs, create a
-        new TensorStoreReadGroup too, rather than reusing that group's cached data.
-        """
-        import zarr
-
-        if session is self.read_session or (session is None and not self._owns_session):
-            raise ValueError("Refreshing a borrowed session requires a fresh read session/context")
-        if session is not None:
-            self.read_session = session
-            self._owns_session = False
-        else:
-            self.read_session.clear()
-        self.group = zarr.open_group(store=self.group.store, path=self.group.path, mode="r")
-        self._arrays.clear()
-        self._dims.clear()
-        self._times = None
-        self._meta = None
-        self.read_stats = ReadStats()
-
-    def _reader(self, array: Any):
-        from zarr.storage import LocalStore
-
-        if not isinstance(array.store, LocalStore):
-            raise ValueError("Sample reads require a local or mounted store; use a remote adapter")
-        path = str(array.path)
-        if (not path or path.startswith("/") or "\\" in path or "\0" in path
-                or any(part in {"", ".", ".."} for part in path.split("/"))):
-            raise ValueError("Sample array path must stay inside its store")
-        return self.read_session.open(array.store.root, path)
-
-    def _read(self, array: Any, leading: TimeIndex = None) -> np.ndarray:
-        reader = self._reader(array)
-        selection = (slice(None),) * len(reader.backend.spec.shape)
-        try:
-            if leading is None:
-                values = reader.read(selection, stats=self.read_stats)
-            elif isinstance(leading, bool | np.bool_):
-                raise TypeError("Time indices must be integers, not booleans")
-            elif isinstance(leading, int | np.integer | slice):
-                axis = int(leading) if isinstance(leading, int | np.integer) else leading
-                values = reader.read((axis, *selection[1:]), stats=self.read_stats)
-            else:
-                indices = np.asarray(leading)
-                if indices.ndim != 1:
-                    raise ValueError("Time indices must be one-dimensional")
-                if indices.size and indices.dtype.kind not in {"i", "u"}:
-                    raise TypeError("Time indices must be integers")
-                values = self.read_session.read_rows(
-                    array.store.root, str(array.path), indices.tolist(), stats=self.read_stats,
-                )
-        except MemoryError as error:
-            raise MemoryError(
-                "Sample selection exceeds the ArrayRoute read allowance; select fewer steps, "
-                "stream a region with FieldReader, or configure a larger LocalReadSession. "
-                + str(error)
-            ) from error
-        return values if values.flags.writeable else values.copy()
 
     # -- time ------------------------------------------------------------------------------
 
@@ -1365,7 +1148,7 @@ class Sample:
     def times(self) -> np.ndarray | None:
         """``(T,)`` float64 time stamps, ``None`` for a steady sample."""
         if self._times is None and "times" in self.group:
-            self._times = self._read(self.group["times"]).astype(np.float64, copy=False)
+            self._times = np.asarray(self.group["times"][...], dtype=np.float64)
         return self._times
 
     @property
@@ -1427,7 +1210,7 @@ class Sample:
 
     def _find_array(self, name: str, location: str | None, lod: int) -> Any:
         g = self._sub(lod)
-        if name.split("/", 1)[0] in ("fields", "cell_fields", "static", "coords", "signals"):
+        if name.split("/", 1)[0] in ("fields", "cell_fields", "static", "coords"):
             return g[name]
         order = {"point": ["fields"], "grid": ["fields"], "cell": ["cell_fields"]}.get(
             location or "", ["fields", "cell_fields"]
@@ -1456,7 +1239,7 @@ class Sample:
         return "cell"
 
     def _location_of(self, name: str, location: str | None, lod: int) -> str:
-        if name.split("/", 1)[0] in ("fields", "cell_fields", "static", "coords", "signals"):
+        if name.split("/", 1)[0] in ("fields", "cell_fields", "static", "coords"):
             return name.split("/", 1)[0]
         g = self._sub(lod)
         if location == "cell" or ("fields" not in g or name not in g["fields"]):
@@ -1485,7 +1268,16 @@ class Sample:
         step without the time axis, a ``slice`` / index list keeps it, ``None`` reads every
         step. ``t`` is ignored for time-independent arrays."""
         arr = self.array(name, location, lod)
-        return self._read(arr, t if self.dims(name, location, lod)[:1] == ["time"] else None)
+        if t is None or self.dims(name, location, lod)[:1] != ["time"]:
+            return np.asarray(arr[...])
+        if isinstance(t, int | np.integer):
+            return np.asarray(arr[int(t)])
+        if isinstance(t, slice):
+            return np.asarray(arr[t])
+        idx = np.asarray(t, dtype=np.int64)
+        return (
+            np.stack([np.asarray(arr[int(i)]) for i in idx]) if idx.size else np.asarray(arr[0:0])
+        )
 
     @property
     def signal_names(self) -> list[str]:
@@ -1496,7 +1288,11 @@ class Sample:
         """A global signal: ``(T, C)`` (``t`` selects steps as in :meth:`field`) or ``(C,)``."""
         signals: Any = self.group["signals"]
         arr = signals[name]
-        return self._read(arr, t if arr.ndim >= 2 else None)
+        if t is None or arr.ndim < 2:
+            return np.asarray(arr[...])
+        if isinstance(t, int | np.integer):
+            return np.asarray(arr[int(t)])
+        return np.asarray(arr[t] if isinstance(t, slice) else arr[...][np.asarray(t)])
 
     @property
     def location(self) -> str:
@@ -1505,65 +1301,19 @@ class Sample:
 
     def static(self, name: str) -> np.ndarray:
         static: Any = self.group["static"]
-        return self._read(static[name])
+        return np.asarray(static[name][...])
 
     def points(self, t: int | None = None, lod: int = 0) -> np.ndarray:
         """Point coordinates ``(N, D)``; with ``t`` and a moving mesh, the positions at step
         ``t``."""
         if self.kind == "grid":
-            axes = self.axes
-            readers = [self._reader(self.group["coords"][axis]) for axis in axes]
-            shape = tuple(reader.backend.spec.shape[0] for reader in readers)
-            output_bytes = math.prod(shape) * len(axes) * np.dtype(np.float32).itemsize
-            read_bytes = sum(reader.plan((slice(None),)).buffer_bytes_upper_bound
-                             for reader in readers)
-            if output_bytes + read_bytes > self.read_session.buffer_bytes:
-                raise MemoryError("Grid points exceed the ArrayRoute allowance; select a region")
-            pool = self.read_session.read_budget
-            reservation = pool.reserve(output_bytes + read_bytes) if pool else nullcontext()
-            with reservation:
-                result = np.empty((*shape, len(axes)), dtype=np.float32)
-                for index, reader in enumerate(readers):
-                    # The aggregate reservation includes coordinate decoding; do not nest it.
-                    worker = ArrayReader(reader.backend, buffer_bytes=reader.buffer_bytes)
-                    values = worker.read((slice(None),), stats=self.read_stats)
-                    broadcast = [1] * len(axes)
-                    broadcast[index] = shape[index]
-                    result[..., index] = values.reshape(broadcast)
-                    del values
-                return result.reshape(-1, len(axes))
+            cs = self.coords
+            mesh = np.meshgrid(*[cs[a] for a in self.axes], indexing="ij")
+            return np.stack([m.reshape(-1) for m in mesh], axis=1).astype(np.float32)
         g = self._sub(lod)
         if t is not None and "points_t" in g:
-            return self._read(g["points_t"], t)
-        return self._read(g["points"])
-
-    def surface(self, lod: int = 0, *, fields: bool = True) -> SurfaceMesh:
-        """Materialize a prepared surface with the existing steady-field contract.
-
-        Each array read is bounded; the returned mesh retains all selected arrays.
-        Transient fields require an explicit time selection via field(), and are
-        omitted here as in the legacy surface helper.
-        """
-        if self.kind != "surface":
-            raise ValueError("SurfaceMesh materialization requires a surface sample")
-        group = self._sub(lod)
-        point_fields: dict[str, np.ndarray] = {}
-        cell_fields: dict[str, np.ndarray] = {}
-        if fields:
-            for key, target in (("fields", point_fields), ("cell_fields", cell_fields)):
-                if key in group:
-                    for name in sorted(group[key].array_keys()):
-                        array = group[key][name]
-                        if array.ndim <= 2:
-                            target[str(name)] = self._read(array)
-        return SurfaceMesh(
-            points=np.asarray(self._read(group["points"]), dtype=np.float32),
-            faces=np.asarray(self._read(group["faces"]), dtype=np.int32),
-            point_fields=point_fields,
-            cell_fields=cell_fields,
-            cell_area=(np.asarray(self._read(group["cell_area"]), dtype=np.float32)
-                       if "cell_area" in group else None),
-        )
+            return np.asarray(g["points_t"][int(t)])
+        return np.asarray(g["points"][...])
 
     @property
     def has_moving_points(self) -> bool:
@@ -1572,19 +1322,13 @@ class Sample:
     @property
     def cells(self) -> np.ndarray:
         """``(K, P)`` connectivity padded with -1 (``faces`` for a surface)."""
-        return self._read(self.group["faces" if self.kind == "surface" else "cells"])
+        return np.asarray(self.group["faces" if self.kind == "surface" else "cells"][...])
 
     @property
     def cell_types(self) -> np.ndarray:
         if "cell_types" in self.group:
-            return self._read(self.group["cell_types"])
-        key = "faces" if self.kind == "surface" else "cells"
-        count = int(self.group[key].shape[0])
-        if count > self.read_session.buffer_bytes:
-            raise MemoryError("Cell types exceed the ArrayRoute allowance")
-        pool = self.read_session.read_budget
-        with pool.reserve(count) if pool else nullcontext():
-            return np.full(count, VTK_TRIANGLE, dtype=np.uint8)
+            return np.asarray(self.group["cell_types"][...])
+        return np.full(len(self.cells), VTK_TRIANGLE, dtype=np.uint8)
 
     def triangles(self) -> np.ndarray:
         """Triangulated connectivity ``(M, 3)`` for plotting (quads split in two; cells with
@@ -1610,7 +1354,7 @@ class Sample:
     @property
     def coords(self) -> dict[str, np.ndarray]:
         coords: Any = self.group["coords"]
-        return {a: self._read(coords[a]) for a in self.axes}
+        return {a: np.asarray(coords[a][...]) for a in self.axes}
 
     @property
     def shape(self) -> tuple[int, ...]:

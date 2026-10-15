@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 import shutil
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -106,16 +106,10 @@ def write_transient_prediction(
     boundary_conditions: Mapping[str, Any] | None = None,
     static: Mapping[str, np.ndarray] | None = None,
     write_zarr: bool = True,
-    field_units: Mapping[str, str] | None = None,
-    validity: Mapping[str, np.ndarray] | None = None,
 ) -> Path:
     """Write ``<sid>.npz`` + ``<sid>.json`` (+ ``<sid>.zarr``). ``pred[name]`` and
     ``true[name]`` are ``(T, X, Y[, Z], C)`` for ``kind="grid"`` or ``(T, N, C)`` for
-    ``"mesh"`` / ``"point_cloud"`` (then ``points`` is required, ``cells`` for a mesh).
-    ``field_units`` maps original field names to units; prediction, truth, signed error
-    and ensemble standard deviation retain the same units. No unit conversion occurs.
-    Validity masks match every field's shape; zero means unobserved. They are recorded
-    both in the evaluator sidecar and as dimensionless chunked ``<name>_valid`` fields."""
+    ``"mesh"`` / ``"point_cloud"`` (then ``points`` is required, ``cells`` for a mesh)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     times = np.asarray(times, dtype=np.float64)
@@ -124,16 +118,6 @@ def write_transient_prediction(
         raise ValueError(f"pred fields {names} != true fields {list(true)}")
     p = {k: np.asarray(v, dtype=np.float32) for k, v in pred.items()}
     t = {k: np.asarray(true[k], dtype=np.float32) for k in names}
-    masks = None
-    if validity is not None:
-        if set(validity) != set(names):
-            raise ValueError("Validity masks must cover exactly the predicted fields")
-        masks = {}
-        for name in names:
-            mask = np.asarray(validity[name])
-            if mask.shape != p[name].shape or not np.isin(mask, [0, 1]).all():
-                raise ValueError(f"{name}: validity must match field shape and contain zero/one")
-            masks[name] = mask.astype(np.uint8)
     for k in names:
         if p[k].shape != t[k].shape or p[k].shape[0] != len(times):
             raise ValueError(
@@ -149,16 +133,7 @@ def write_transient_prediction(
             t_index if t_index is not None else np.arange(len(times)), dtype=np.int64
         ),
     }
-    if arrays["t_index"].shape != times.shape:
-        raise ValueError("t_index must match the time vector")
     if ensemble is not None:
-        if set(ensemble) != set(names):
-            raise ValueError("Ensemble fields must match prediction fields")
-        for name in names:
-            if ensemble[name].ndim != p[name].ndim + 1 or ensemble[name].shape[1:] != p[name].shape:
-                raise ValueError(f"{name}: ensemble must have shape (members, *field.shape)")
-            if ensemble[name].shape[0] < 1:
-                raise ValueError(f"{name}: ensemble must contain at least one member")
         arrays["ensemble"] = _stack({k: ensemble[k] for k in names})
     if points is not None:
         arrays["points"] = np.asarray(points, dtype=np.float32)
@@ -166,13 +141,6 @@ def write_transient_prediction(
         arrays["spacing"] = np.asarray(spacing, dtype=np.float64)
     np.savez_compressed(out_dir / f"{sample_id}.npz", **arrays)
     meta = {"id": sample_id, "kind": kind, "n_steps": int(len(times)), **dict(info or {})}
-    if ensemble is not None:
-        meta["ensemble_members"] = {name: int(ensemble[name].shape[0]) for name in names}
-    if masks is not None:
-        np.savez_compressed(out_dir / f"{sample_id}.validity.npz", **masks)
-        meta["validity_file"] = f"{sample_id}.validity.npz"
-    if field_units is not None:
-        meta["field_units"] = dict(field_units)
     if len(times) > 1:
         meta.setdefault("dt", float(np.median(np.diff(times))))
     write_json(out_dir / f"{sample_id}.json", meta)
@@ -196,10 +164,6 @@ def write_transient_prediction(
             static,
             std,
             str(meta.get("time_units", "s")),
-            field_units,
-            masks,
-            ensemble,
-            arrays["t_index"],
         )
     return out_dir / f"{sample_id}.npz"
 
@@ -218,10 +182,6 @@ def _write_store(
     static: Mapping[str, np.ndarray] | None,
     std: Mapping[str, np.ndarray] | None = None,
     time_units: str = "s",
-    field_units: Mapping[str, str] | None = None,
-    validity: Mapping[str, np.ndarray] | None = None,
-    ensemble: Mapping[str, np.ndarray] | None = None,
-    t_index: np.ndarray | None = None,
 ) -> None:
     """Reuse the dataset writers in a scratch directory, then move the store into place."""
     from frontier_data.arrays import write_grid_sample, write_mesh_sample, write_points_sample
@@ -234,16 +194,6 @@ def _write_store(
         fields[f"{k}_err"] = pred[k] - true[k]
         if std is not None and k in std:
             fields[f"{k}_std"] = std[k]
-        if validity is not None:
-            fields[f"{k}_valid"] = validity[k]
-    units = {
-        f"{name}_{suffix}": unit
-        for name, unit in (field_units or {}).items()
-        for suffix in ("pred", "true", "err", "std")
-        if f"{name}_{suffix}" in fields
-    }
-    if validity is not None:
-        units.update({f"{name}_valid": "1" for name in validity})
     tmp = path.parent / f".{path.stem}.tmp"
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -253,7 +203,6 @@ def _write_store(
             tmp,
             "s",
             fields=fields,
-            field_units=units,
             times=times,
             time_units=time_units,
             ndim=nd,
@@ -269,7 +218,6 @@ def _write_store(
             points=points,
             cells=cells,
             fields=fields,
-            field_units=units,
             times=times,
             static=static,
             time_units=time_units,
@@ -281,30 +229,12 @@ def _write_store(
             "s",
             points=points,
             fields=fields,
-            field_units=units,
             times=times,
             static=static,
             time_units=time_units,
         )
     else:
         raise ValueError("mesh / point_cloud predictions need `points`")
-    import zarr
-
-    # Dataset writers put units in meta.json; prediction archives retain only the store.
-    store = zarr.open_group(str(tmp / "samples" / "s" / STORE_NAMES[kind]), mode="a")
-    for name, unit in units.items():
-        store[f"fields/{name}"].attrs["units"] = unit
-    if t_index is not None:
-        store.create_array("t_index", data=t_index)
-    if ensemble is not None:
-        members = store.create_group("ensemble")
-        for name, values in ensemble.items():
-            array = members.create_array(
-                name, data=np.asarray(values, dtype=np.float32),
-                chunks=(1, *store[f"fields/{name}_pred"].chunks)
-            )
-            if field_units and name in field_units:
-                array.attrs["units"] = field_units[name]
     if path.exists():
         shutil.rmtree(path)
     shutil.move(str(tmp / "samples" / "s" / STORE_NAMES[kind]), str(path))
@@ -363,35 +293,20 @@ def list_transient_predictions(out_dir: str | Path) -> list[str]:
         ids = json.loads(path.read_text()).get("samples")
         if isinstance(ids, list):
             return [str(i) for i in ids]
-    return sorted(p.stem for p in out_dir.glob("*.npz") if not p.name.endswith(".validity.npz"))
+    return sorted(p.stem for p in out_dir.glob("*.npz"))
 
 
-def pack_prediction_store(
-    out_dir: str | Path,
-    sample_id: str,
-    *,
-    max_archive_bytes: int = 1 << 40,
-    buffer_bytes: int = 1 << 20,
-    cancelled: Callable[[], bool] | None = None,
-) -> Path:
+def pack_prediction_store(out_dir: str | Path, sample_id: str) -> Path:
     """Tar ``<sid>.zarr`` into ``<sid>.zarr.tar`` (uncompressed: the chunks already are; the
     archive's top-level directory is ``<sid>.zarr``). Upload it as the run artifact
-    ``predictions/<sid>.zarr.tar``. Identical store paths/bytes produce identical archives
-    independent of file timestamps, permissions and ownership. The source store must stay
-    immutable while packing; a completed archive atomically replaces a previous archive.
-    Cancellation/failure preserves the previous archive. The default archive limit is
-    1 TiB and can be explicitly raised; copying/output share a bounded byte allowance."""
-    from arrayroute.archive import pack_directory
+    ``predictions/<sid>.zarr.tar``."""
+    import tarfile
 
-    if not sample_id or sample_id in {".", ".."} or any(c in sample_id for c in "/\\\x00"):
-        raise ValueError("Prediction sample id must be a single safe path component")
     out_dir = Path(out_dir)
     store = out_dir / f"{sample_id}.zarr"
     if not store.is_dir():
         raise FileNotFoundError(store)
     dest = out_dir / f"{sample_id}.zarr.tar"
-    pack_directory(
-        store, dest, archive_name=store.name, max_output_bytes=max_archive_bytes,
-        buffer_bytes=buffer_bytes, replace=True, cancelled=cancelled,
-    )
+    with tarfile.open(dest, "w") as tar:
+        tar.add(store, arcname=store.name)
     return dest

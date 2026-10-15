@@ -43,9 +43,6 @@ from typing import Any
 
 import numpy as np
 
-from arrayroute.reader import ArrayReader
-from arrayroute.session import LocalReadSession
-
 log = logging.getLogger(__name__)
 
 STORE_DIR = ".frontier"
@@ -53,7 +50,7 @@ IGNORED_NAMES = {".DS_Store", "Thumbs.db", STORE_DIR}
 HASH_BLOCK = 4 << 20
 #: paths under a sample directory are stored in a per-sample subtree
 SAMPLES_DIR = "samples"
-DIFF_PERCENTILE_SAMPLES = 65536
+DIFF_MAX_ELEMENTS = 4_000_000
 
 ProgressFn = Callable[[int, int, str], None]
 
@@ -883,20 +880,9 @@ class VersionStore:
         b: str = "HEAD",
         *,
         arrays: bool = True,
-        percentile_samples: int = DIFF_PERCENTILE_SAMPLES,
-        read_engine: str = "zarr-python",
-        read_buffer_bytes: int = 128 << 20,
+        max_elements: int = DIFF_MAX_ELEMENTS,
     ) -> dict[str, Any]:
-        """Structural and full-array statistical diff, with bounded numerical reads.
-
-        ``percentile_samples`` limits the deterministic percentile sample, not the exact
-        changed count or finite-pair error metrics. Immutable version materialization
-        still visits referenced files; this is not a constant-time metadata operation.
-        """
-        if (isinstance(percentile_samples, bool) or not isinstance(percentile_samples, int)
-                or not 1 <= percentile_samples <= 4_000_000):
-            raise ValueError("percentile_samples must be an integer in [1, 4000000]")
-        session = LocalReadSession(read_engine, buffer_bytes=read_buffer_bytes)
+        """Structural + statistical diff between two versions (section 5 of the spec)."""
         va, vb = self.version(a), self.version(b)
         ta, tb = self.flatten(va), self.flatten(vb)
         added = sorted(p for p in tb if p not in ta)
@@ -936,8 +922,7 @@ class VersionStore:
                         entry[name.split(".")[0]] = {"added": True}
                 if arrays:
                     entry["arrays"] = _diff_sample_arrays(
-                        da / SAMPLES_DIR / sid, db / SAMPLES_DIR / sid, sub_a, sub_b,
-                        percentile_samples, session
+                        da / SAMPLES_DIR / sid, db / SAMPLES_DIR / sid, sub_a, sub_b, max_elements
                     )
                 out["samples"]["modified"][sid] = entry
         out["scalars"] = _scalar_summary(out["samples"]["modified"])
@@ -1124,9 +1109,90 @@ def _array_dirs(sub: dict[str, list]) -> dict[str, str]:
     return out
 
 
+def array_stats(a: np.ndarray) -> dict[str, float]:
+    a = np.asarray(a)
+    if a.dtype.kind not in "fiub":
+        return {"n": float(a.size)}
+    x = a.astype(np.float64, copy=False).reshape(-1)
+    finite = np.isfinite(x)
+    nan_frac = float(1.0 - finite.mean()) if x.size else 0.0
+    x = x[finite]
+    if x.size == 0:
+        return {"n": float(a.size), "nan_frac": nan_frac}
+    q = np.percentile(x, [1, 50, 99])
+    return {
+        "n": float(a.size),
+        "min": float(x.min()),
+        "max": float(x.max()),
+        "mean": float(x.mean()),
+        "std": float(x.std()),
+        "p01": float(q[0]),
+        "p50": float(q[1]),
+        "p99": float(q[2]),
+        "nan_frac": nan_frac,
+    }
+
+
+def _subsample(a: np.ndarray, max_elements: int) -> np.ndarray:
+    if a.size <= max_elements:
+        return a
+    flat = a.reshape(-1)
+    idx = np.linspace(0, flat.size - 1, max_elements).astype(np.int64)
+    return flat[idx]
+
+
+def _read_array(path: Path) -> np.ndarray | None:
+    import zarr
+
+    try:
+        arr = zarr.open_array(str(path), mode="r")
+    except Exception:
+        return None
+    return np.asarray(arr[...])
+
+
+def compare_arrays(a: np.ndarray | None, b: np.ndarray | None, max_elements: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if a is None and b is None:
+        return {"note": "unreadable"}
+    if a is None:
+        assert b is not None
+        out.update(
+            {"n_before": None, "n_after": int(b.size), "after": array_stats(b), "note": "added"}
+        )
+        return out
+    if b is None:
+        out.update(
+            {"n_before": int(a.size), "n_after": None, "before": array_stats(a), "note": "removed"}
+        )
+        return out
+    out["n_before"], out["n_after"] = int(a.size), int(b.size)
+    out["shape_before"], out["shape_after"] = list(a.shape), list(b.shape)
+    out["before"], out["after"] = array_stats(a), array_stats(b)
+    if a.shape != b.shape:
+        out["note"] = "shape changed"
+        return out
+    if a.dtype.kind in "fiub" and b.dtype.kind in "fiub":
+        xa = _subsample(a, max_elements).astype(np.float64)
+        xb = _subsample(b, max_elements).astype(np.float64)
+        both_nan = np.isnan(xa) & np.isnan(xb)
+        changed = (xa != xb) & ~both_nan
+        d = np.where(np.isfinite(xa) & np.isfinite(xb), xb - xa, 0.0)
+        out["n_changed"] = int(changed.sum() * (a.size / max(xa.size, 1)))
+        out["frac_changed"] = float(changed.mean()) if xa.size else 0.0
+        out["max_abs_diff"] = float(np.abs(d).max()) if d.size else 0.0
+        na = float(np.sqrt(np.sum(xa[np.isfinite(xa)] ** 2)))
+        out["rel_l2_diff"] = float(np.sqrt(np.sum(d**2)) / na) if na > 0 else None
+        if xa.size < a.size:
+            out["subsampled"] = int(xa.size)
+    else:
+        out["n_changed"] = int(np.sum(a != b))
+        out["frac_changed"] = float(np.mean(a != b))
+    return out
+
+
 def _diff_sample_arrays(
-    da: Path, db: Path, sub_a: dict[str, list], sub_b: dict[str, list],
-    percentile_samples: int, session: LocalReadSession,
+    da: Path, db: Path, sub_a: dict[str, list], sub_b: dict[str, list], max_elements: int
 ) -> dict[str, Any]:
     arrays_a, arrays_b = _array_dirs(sub_a), _array_dirs(sub_b)
     changed: set[str] = set()
@@ -1141,26 +1207,11 @@ def _diff_sample_arrays(
             if d in arrays_a or d in arrays_b:
                 changed.add(d)
                 break
-    from arrayroute.difference import compare_array_readers
-
-    def open_array(
-        base: Path, directory: str, present: dict[str, str],
-    ) -> ArrayReader | None:
-        if directory not in present:
-            return None
-        metadata = json.loads((base / directory / "zarr.json").read_text())
-        if metadata.get("node_type") == "group":
-            return None
-        store = present[directory]
-        key = directory[len(store) + 1:]
-        return session.open(base / store, key)
-
     out: dict[str, Any] = {}
     for d in sorted(changed):
-        a = open_array(da, d, arrays_a)
-        b = open_array(db, d, arrays_b)
-        if a is not None or b is not None:
-            out[d] = compare_array_readers(a, b, percentile_samples=percentile_samples)
+        a = _read_array(da / d) if d in arrays_a else None
+        b = _read_array(db / d) if d in arrays_b else None
+        out[d] = compare_arrays(a, b, max_elements)
     return out
 
 
