@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -65,9 +66,13 @@ def test_init_commit_sharing(ds: Path) -> None:
     assert v1.samples["case_0"] == v0.samples["case_0"]
     assert v1.samples["case_1"] != v0.samples["case_1"]
     assert v1.stats["n_new_bytes"] < v0.stats["n_bytes"] / 2
-    # objects are hardlinked into the working tree: no duplicated bytes
+    # objects are hardlinked into the working tree: no duplicated bytes (Windows keeps
+    # copies: a read-only hardlink would block every rename and delete there)
     obj = vs.object_path(vs.flatten(v1)["manifest.json"].hash)
-    assert obj.stat().st_ino == (ds / "manifest.json").stat().st_ino
+    if os.name == "nt":
+        assert obj.read_bytes() == (ds / "manifest.json").read_bytes()
+    else:
+        assert obj.stat().st_ino == (ds / "manifest.json").stat().st_ino
     assert not (obj.stat().st_mode & 0o222)
 
 

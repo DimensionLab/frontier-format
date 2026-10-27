@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from pydantic import BaseModel, Field
 
+from frontier_data.fsutil import replace_file
 from frontier_data.mesh import SurfaceMesh
 
 if TYPE_CHECKING:
@@ -307,7 +308,7 @@ def write_json(path: Path, obj: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2, sort_keys=False, default=_json_default))
-    tmp.replace(path)
+    replace_file(tmp, path)
 
 
 def _json_default(o: Any) -> Any:

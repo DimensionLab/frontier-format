@@ -14,11 +14,13 @@ Layout inside a dataset directory::
       index.json                 working-tree cache {path: {hash, size, mtime_ns, ino}}
       provenance.jsonl           append-only records (version / op / assertion / approval / note)
 
-Working-tree files are hardlinks to objects (copies where the filesystem refuses hardlinks),
-so a checkout costs directory entries, not bytes, and an op that renames a field writes one
-new ``zarr.json`` and no chunk. Object files are mode 0o444: any attempt to edit a chunk in
-place fails loudly instead of silently corrupting history (every writer in this package and
-zarr 3 itself write whole files atomically, so normal use never trips this).
+Working-tree files are hardlinks to objects (copies where the filesystem refuses hardlinks,
+and always on Windows, where a read-only hardlink would also block the atomic rename and
+delete that every writer relies on), so a checkout costs directory entries, not bytes, and
+an op that renames a field writes one new ``zarr.json`` and no chunk. Object files are mode
+0o444: any attempt to edit a chunk in place fails loudly instead of silently corrupting
+history (every writer in this package and zarr 3 itself write whole files atomically, so
+normal use never trips this).
 
 The version id is content-addressed (``v_`` + 16 hex of the sha256 of the sorted
 ``path\\0hash`` lines): the same bytes on two machines give the same id, which is what the
@@ -42,6 +44,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from frontier_data.fsutil import replace_file
 
 log = logging.getLogger(__name__)
 
@@ -202,7 +206,7 @@ class VersionStore:
         self.dir.mkdir(exist_ok=True)
         tmp = self.dir / "HEAD.tmp"
         tmp.write_text(version_id + "\n")
-        tmp.replace(self.dir / "HEAD")
+        replace_file(tmp, self.dir / "HEAD")
 
     def _ensure_dirs(self) -> None:
         for d in (self.dir, self.objects, self.trees, self.versions_dir, self.refs):
@@ -222,7 +226,7 @@ class VersionStore:
         self.dir.mkdir(exist_ok=True)
         tmp = self.dir / "index.json.tmp"
         tmp.write_text(json.dumps(self._index or {}, separators=(",", ":")))
-        tmp.replace(self.dir / "index.json")
+        replace_file(tmp, self.dir / "index.json")
 
     # -- scanning ----------------------------------------------------------------------------
 
@@ -288,6 +292,13 @@ class VersionStore:
 
     def _can_hardlink(self) -> bool:
         if self._hardlinks is None:
+            if os.name == "nt":
+                # A hardlink shares the read-only attribute with the object, and Windows
+                # refuses to rename over, overwrite or delete a read-only file, so every
+                # writer (zarr's atomic chunk writes included) would fail on a versioned
+                # working tree. Versions are copies there: more bytes, same guarantees.
+                self._hardlinks = False
+                return False
             self._ensure_dirs()
             probe = self.dir / ".probe"
             link = self.dir / ".probe.link"
@@ -330,7 +341,7 @@ class VersionStore:
             if not same:
                 tmp = src.with_name(src.name + ".vtmp")
                 os.link(obj, tmp)
-                os.replace(tmp, src)
+                replace_file(tmp, src)
         st = os.stat(src)
         self.index[rel] = {
             "hash": entry.hash,
@@ -683,7 +694,7 @@ class VersionStore:
         # temp file + rename: a hardlink clone of the store must not see this tag
         tmp = self.refs / f".{name}.tmp"
         tmp.write_text(vid + "\n")
-        tmp.replace(self.refs / name)
+        replace_file(tmp, self.refs / name)
         return vid
 
     def untag(self, name: str) -> None:

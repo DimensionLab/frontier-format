@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -32,6 +31,7 @@ from frontier_data.dataset import (
     _compressors,
     write_json,
 )
+from frontier_data.fsutil import remove_tree, replace_file
 
 LOCATION_GROUP = {"point": "fields", "grid": "fields", "cell": "cell_fields", "static": "static"}
 GROUP_LOCATION = {"fields": "point", "cell_fields": "cell", "static": "static"}
@@ -47,7 +47,7 @@ def write_text_atomic(path: Path, text: str) -> None:
     """Write via a temporary file and rename: versioned files are read-only hardlinks."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text)
-    tmp.replace(path)
+    replace_file(tmp, path)
 
 
 def save_manifest(root: Path, manifest: Manifest) -> None:
@@ -212,7 +212,7 @@ class SampleEditor:
         # leaves the stored LOD levels valid
         unchanged = location == "static" or self._holds(name, location, a, dims)
         if target.exists():
-            shutil.rmtree(target)
+            remove_tree(target)
         arr = group.create_array(
             leaf, shape=a.shape, dtype=a.dtype, chunks=chunks, compressors=_compressors()
         )
@@ -349,7 +349,7 @@ class SampleEditor:
         loc = location or self.location_of(name)
         p = self.array_path(name, loc)
         if p.exists():
-            shutil.rmtree(p)
+            remove_tree(p)
             if loc != "static":
                 self.mark_lods_stale()
         self.reopen()
@@ -377,7 +377,7 @@ class SampleEditor:
         a = np.ascontiguousarray(np.asarray(data))
         p = self.store_path / name
         if p.exists():
-            shutil.rmtree(p)
+            remove_tree(p)
         chunks = (
             tuple(a.shape)
             if name == "times" or a.ndim == 1

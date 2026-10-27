@@ -22,7 +22,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 PROTOCOL = 1
@@ -37,16 +37,18 @@ def restore_file(source: Path, destination: Path) -> None:
             raise
         # Container /tmp and persistent volumes are different filesystems. Publish on
         # the destination filesystem only after the complete file has been copied.
-        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            try:
-                with source.open("rb") as content:
-                    shutil.copyfileobj(content, stream)
+        # The temporary file is closed before the rename: Windows refuses to rename or
+        # delete a file that is still open.
+        stream = tempfile.NamedTemporaryFile(dir=destination.parent, delete=False)
+        temporary = Path(stream.name)
+        try:
+            with stream, source.open("rb") as content:
+                shutil.copyfileobj(content, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
-                temporary.replace(destination)
-            finally:
-                temporary.unlink(missing_ok=True)
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
         source.unlink()
 
 
@@ -65,7 +67,10 @@ def unpack(archive: Path, root: Path) -> None:
             path = Path(member.name)
             if (
                 path.is_absolute()
+                or PurePosixPath(member.name).is_absolute()
+                or PureWindowsPath(member.name).is_absolute()
                 or ".." in path.parts
+                or ".." in PurePosixPath(member.name).parts
                 or not path.parts
                 or not (member.isfile() or member.isdir())
                 or member.name in names
@@ -117,7 +122,7 @@ def replace(value: Any, mappings: dict[str, str]) -> Any:
 
 def paths_in(value: Any) -> set[Path]:
     if isinstance(value, str):
-        if value.startswith("/") and "\n" not in value:
+        if (value.startswith("/") or Path(value).is_absolute()) and "\n" not in value:
             try:
                 path = Path(value)
                 if path.exists():

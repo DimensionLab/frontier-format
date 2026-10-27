@@ -435,9 +435,13 @@ def _report(root: Path) -> str:
     import json
 
     rep = json.loads((root / "quality" / "report.json").read_text())
-    return json.dumps(
+    text = json.dumps(
         {k: v for k, v in rep.items() if k not in ("generated_at", "elapsed_s")}, sort_keys=True
-    ).replace(str(root), "<root>")
+    )
+    # the root appears JSON-escaped (Windows backslashes doubled) and as POSIX text
+    for form in (json.dumps(str(root))[1:-1], str(root), root.as_posix()):
+        text = text.replace(form, "<root>")
+    return text
 
 
 def test_quality_check_uses_the_worker_pool_and_reports_the_same(tmp_path: Path) -> None:

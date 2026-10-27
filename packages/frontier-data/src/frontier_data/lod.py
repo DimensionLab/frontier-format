@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 
+from frontier_data.fsutil import replace_file
 from frontier_data.mesh import SurfaceMesh
 
 log = logging.getLogger(__name__)
@@ -424,7 +425,7 @@ def add_mesh_lods(
                 meta["lod_levels"] = present
                 tmp = meta_path.with_name(meta_path.name + ".tmp")
                 tmp.write_text(json.dumps(meta, indent=1))
-                tmp.replace(meta_path)
+                replace_file(tmp, meta_path)
         out[sid] = present
         msg = f"{sid}: {len(faces)} triangles -> levels {present}" + "".join(
             f", lod {lvl}: {len(f)} faces" for lvl, (_, f) in sorted(maps.items())

@@ -36,6 +36,7 @@ from typing import Any, Literal
 import numpy as np
 
 from frontier_data.dataset import Dataset, SampleMeta, write_json
+from frontier_data.fsutil import replace_file
 from frontier_data.mesh import SurfaceMesh
 from frontier_data.splits import TrajectoryFingerprint, find_leakage, find_trajectory_leakage
 
@@ -812,7 +813,7 @@ def run_quality(
 
         tmp = out_dir / "report.html.tmp"  # atomic: versioned files are read-only
         tmp.write_text(render_html(report))
-        tmp.replace(out_dir / "report.html")
+        replace_file(tmp, out_dir / "report.html")
     ds.manifest.quality = "quality/report.json"
     ds.save_manifest()
     log.info("quality: %s (%s) in %.1fs", ds.name, ds_status, report["elapsed_s"])
