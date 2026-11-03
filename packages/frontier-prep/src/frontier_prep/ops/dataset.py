@@ -243,6 +243,11 @@ def _invariants_close(a: dict[str, Any], b: dict[str, Any], tol: float) -> bool:
 class SplitParams(Params):
     strategy: Literal["random", "parameter_holdout", "group"] = "random"
     fractions: list[float] = Field(default_factory=lambda: [0.8, 0.1, 0.1])
+    calibration_fraction: float = Field(
+        default=0.0, ge=0, lt=1,
+        description="Fraction of all samples/groups reserved from train for calibration; "
+        "validation and test stay unchanged. Positive values reserve at least one unit.",
+    )
     seed: int = 0
     parameter: str | None = Field(default=None, description="parameter_holdout: which parameter.")
     holdout_fraction: float = 0.15
@@ -263,10 +268,10 @@ class SplitParams(Params):
 @register
 class Split(BaseOp):
     id = "prep.dataset.split"
-    version = "1.0.0"
+    version = "1.1.0"
     category = "dataset"
     summary = (
-        "Assign train/val/test (random, parameter hold-out or group-aware) and prove no leakage: "
+        "Assign train/val/test with optional reserved calibration cases and prove no leakage: "
         "id overlap, group straddling, duplicate geometry, nearest-neighbour parameter distances."
     )
     when_to_use = (
@@ -284,7 +289,8 @@ class Split(BaseOp):
             Change(
                 target="manifest/splits",
                 action="modify",
-                detail={"strategy": params.strategy, "seed": params.seed},
+                detail={"strategy": params.strategy, "seed": params.seed,
+                        "calibration_fraction": params.calibration_fraction},
             )
         ]
 
@@ -314,7 +320,8 @@ class Split(BaseOp):
         pmap = {e.id: {**e.geometry_params, **e.parameters} for e in manifest.samples}
         fr = tuple(params.fractions)
         if params.strategy == "random":
-            res = make_split("random", ids, fractions=fr, seed=params.seed)
+            res = make_split("random", ids, fractions=fr, seed=params.seed,
+                             calibration_fraction=params.calibration_fraction)
         elif params.strategy == "parameter_holdout":
             assert params.parameter is not None
             res = make_split(
@@ -325,13 +332,15 @@ class Split(BaseOp):
                 holdout_fraction=params.holdout_fraction,
                 side=params.side,
                 seed=params.seed,
+                calibration_fraction=params.calibration_fraction,
             )
         else:
             if params.group_key == "group":
                 groups: dict[str, str | None] = {e.id: e.group for e in manifest.samples}
             else:
                 groups = {e.id: _geometry_hash(ref, e.id) for e in manifest.samples}
-            res = make_split("group", ids, groups=groups, fractions=fr, seed=params.seed)
+            res = make_split("group", ids, groups=groups, fractions=fr, seed=params.seed,
+                             calibration_fraction=params.calibration_fraction)
         proof = leakage_proof(ref, manifest, res.splits, pmap)
         name = params.family or params.strategy
         manifest.split_families[name] = {

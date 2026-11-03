@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from frontier_data.board_run import EVENT_PREFIX, is_board_document, one_line, run_board
 
 
@@ -20,6 +22,34 @@ def _events(text: str) -> list[dict[str, Any]]:
 
 def _states(events: list[dict[str, Any]], step: str) -> list[str]:
     return [e["to"] for e in events if e["type"] == "step.state" and e.get("step") == step]
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+def test_evaluation_calibration_does_not_reuse_validation(tmp_path, monkeypatch, capsys, reserved):
+    from frontier_data.board_run import BoardRun
+
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    splits = {"train": ["train-case"], "val": ["selection-case"], "test": ["test-case"]}
+    if reserved:
+        splits["calibration"] = ["reserved-case"]
+    (dataset / "manifest.json").write_text(json.dumps({"splits": splits}))
+    runner = BoardRun(_doc(tmp_path))
+    run = {"id": "run-test"}
+    monkeypatch.setattr(runner, "_trained", lambda *args: (run, tmp_path / "best.pt", str(dataset)))
+    monkeypatch.setattr(runner, "_run_env", lambda run: {})
+    commands = []
+    monkeypatch.setattr(runner, "_tools", lambda step, title, items: commands.extend(items) or True)
+    assert runner._evaluate({"id": "report", "params": {}}, tmp_path / "eval", True) == run
+    predictions = [
+        command for command, _ in commands if command[:2] == ["frontier_train", "predict"]
+    ]
+    if reserved:
+        assert len(predictions) == 1
+        assert predictions[0][predictions[0].index("--split") + 1] == "calibration"
+    else:
+        assert not predictions
+        assert "no reserved calibration split" in capsys.readouterr().out
 
 
 def _doc(out: Path, steps: dict[str, Any] | None = None, **train: Any) -> dict[str, Any]:
@@ -42,6 +72,26 @@ def _doc(out: Path, steps: dict[str, Any] | None = None, **train: Any) -> dict[s
             "steps": steps or {},
         },
     }
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_recipe_runs_through_preparation_cli_and_retains_result(
+    tmp_path: Path, capfd: Any, valid: bool,
+) -> None:
+    doc = _doc(tmp_path)
+    params = {"map": {"p": "pressure"}} if valid else {"invalid_parameter": 1}
+    doc["nodes"] = doc["nodes"][:3] + [{
+        "id": "prepare", "kind": "recipe", "inputs": ["sink"],
+        "params": {"text": json.dumps({"name": "rename", "steps": [
+            {"op": "prep.fields.rename", "params": params},
+        ]})},
+    }]
+    assert run_board(doc, workers=1) is valid
+    events = _events(capfd.readouterr().out)
+    result = json.loads((tmp_path / "work/prepare/result.json").read_text())
+    assert result["ok"] is valid
+    assert result["steps"][0]["status"] == ("ok" if valid else "failed")
+    assert _states(events, "prepare") == ["running", "succeeded" if valid else "failed"]
 
 
 def test_steps_report_running_progress_and_outputs_and_a_failure_skips_what_follows(

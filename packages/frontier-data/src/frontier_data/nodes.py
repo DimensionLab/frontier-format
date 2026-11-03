@@ -101,13 +101,12 @@ def hf_source(ctx: NodeContext) -> list[dict[str, Any]]:
     "local_source",
     "source",
     "sample",
-    description="Use already-downloaded AhmedML runs under raw_dir without touching the network.",
+    description="Read local AhmedML runs without changing source files or touching the network.",
     params={"runs": "1-8", "raw_dir": str(hf.DEFAULT_RAW_DIR)},
 )
 def local_source(ctx: NodeContext) -> list[dict[str, Any]]:
     runs = _runs_param(ctx)
     raw_dir = Path(ctx.param("raw_dir", hf.DEFAULT_RAW_DIR))
-    store = hf.ProvenanceStore(raw_dir)
     items = []
     for run in runs:
         files: dict[str, str] = {}
@@ -119,12 +118,13 @@ def local_source(ctx: NodeContext) -> list[dict[str, Any]]:
                     continue
                 raise FileNotFoundError(f"{p} missing (run local download first)")
             files[role] = str(p)
-            rec = store.record(
-                rel, p, hf.resolve_url(ahmedml.HF_REPO, rel, None, ahmedml.HF_REPO_TYPE), None
-            )
             prov.append(
                 RawFileRecord(
-                    role=role, repo_path=rel, url=rec.url, sha256=rec.sha256, size=rec.size
+                    role=role,
+                    repo_path=rel,
+                    url=p.resolve().as_uri(),
+                    sha256=hf.sha256_of(p),
+                    size=p.stat().st_size,
                 ).model_dump()
             )
         items.append(
@@ -136,7 +136,6 @@ def local_source(ctx: NodeContext) -> list[dict[str, Any]]:
                 "source": f"local:{raw_dir}",
             }
         )
-    store.save()
     return items
 
 
@@ -360,10 +359,10 @@ def _sink_finalize(ctx: NodeContext, results: list[dict[str, Any]]) -> dict[str,
     writer = DatasetWriter(
         out_dir,
         name=str(ctx.param("name", out_dir.name)),
-        source=ctx.param(
-            "source",
-            {"repo": ahmedml.HF_REPO, "license": ahmedml.LICENSE, "citation": ahmedml.PAPER_URL},
-        ),
+        source=ctx.param("source", {}),
+        license=ctx.param("license"),
+        citation=ctx.param("citation"),
+        hub_id=ctx.param("hub_id"),
     )
     for r in results:
         if "entry" not in r:
@@ -382,7 +381,15 @@ def _sink_finalize(ctx: NodeContext, results: list[dict[str, Any]]) -> dict[str,
     "sink",
     "sample",
     description="Write samples/<id>/ (zarr v3 surface, meta.json, forces.json) and the manifest.",
-    params={"out_dir": "datasets/out", "name": None, "copy_stl": False},
+    params={
+        "out_dir": "datasets/out",
+        "name": None,
+        "copy_stl": False,
+        "source": {},
+        "license": None,
+        "citation": None,
+        "hub_id": None,
+    },
     finalize=_sink_finalize,
 )
 def dataset_sink(ctx: NodeContext, item: dict[str, Any]) -> dict[str, Any]:
@@ -517,6 +524,10 @@ def ahmedml_pipeline(
         out_dir=str(out_dir),
         name=name or out_dir.name,
         copy_stl=copy_stl,
+        source={"repo": ahmedml.HF_REPO, "license": ahmedml.LICENSE, "citation": ahmedml.PAPER_URL},
+        license=ahmedml.LICENSE,
+        citation=ahmedml.PAPER_URL,
+        hub_id="ahmedml",
     )
     p.add("split", "split", ["sink"], out_dir=str(out_dir), strategy=split_strategy)
     if quality:

@@ -137,11 +137,32 @@
               "title": "Supabase session issuer",
               "type": "string"
             },
+            "providers": {
+              "default": [],
+              "description": "Supabase provider identifiers offered at sign-in, for example google, github, azure or custom:company. Configure provider credentials on Supabase, never in the client.",
+              "items": {
+                "type": "string"
+              },
+              "title": "Sign-in providers",
+              "type": "array"
+            },
             "publishable_key": {
               "default": "",
               "description": "Public publishable or legacy anon key. Never a service-role or secret key.",
               "title": "Supabase publishable key",
               "type": "string"
+            },
+            "signup": {
+              "default": true,
+              "description": "Show sign-up in Frontier. Supabase Auth must also permit registration; this presentation setting does not override the identity provider policy.",
+              "title": "Offer account creation",
+              "type": "boolean"
+            },
+            "sso": {
+              "default": false,
+              "description": "Show the SAML organization sign-in flow. Configure trusted SSO providers and organization policies in Supabase.",
+              "title": "Offer enterprise SSO",
+              "type": "boolean"
             },
             "url": {
               "default": "",

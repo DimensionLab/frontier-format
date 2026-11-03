@@ -2,9 +2,10 @@
 """Quality checks for transient (time-dependent) and non-surface samples (format v1.1).
 
 :func:`transient_sample_pass` is the per-sample pass that :func:`frontier_data.quality.run_quality`
-uses for every sample that is not a steady surface. It reads one step at a time, never a whole
-trajectory (``sample.array(name)[i]``: what ``sample.field(name, t=i)`` reads, without looking
-the array up again for every step), and yields these checks:
+uses for every sample that is not a steady surface. Field scans use bounded ArrayRoute
+batches across steps; spectra select the spatial crop before reading. Other field summaries
+and static non-finite checks stream bounded reads. Signal normalization uses bounded fitted
+readers; time axes, retained reports and FFT workspaces remain separate. The pass yields:
 
 * ``nan_inf_per_step``: non-finite values per step and field.
 * ``temporal_continuity``: jumps, frozen frames, duplicated steps, and the ``times`` axis.
@@ -23,7 +24,8 @@ Cost model: the cheap statistics (non-finite count, norms, step change, hash, sp
 RMS) are taken at every step up to :data:`MAX_SCAN_STEPS` steps (longer trajectories are scanned
 with a stride, reported as ``stride`` in the check details). Autocorrelations use at most
 :data:`EXPENSIVE_MAX_STEPS` time origins and spectra a handful of steps. Percentiles, the CFL
-p99 and the autocorrelation are computed on a fixed random set of probe points.
+p99 for time-dependent velocity and the autocorrelation use fixed probe points. Static or
+steady velocity CFL uses exact full-selection speed percentiles through a derived reader.
 """
 
 from __future__ import annotations
@@ -33,16 +35,28 @@ import math
 import warnings
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from frontier_data.quality import CheckResult, Status, field_stats
+from arrayroute.backends import NumpyBackend
+from arrayroute.derived import VectorMagnitudeBackend
+from arrayroute.hashing import DigestPipeline
+from arrayroute.ordered import OrderedSelection, read_flat
+from arrayroute.quantiles import count_nonfinite, finite_statistics
+from arrayroute.reader import ArrayReader, ReadStats
+from arrayroute.rows import read_rows
+from arrayroute.standardized import ALGORITHM as SIGNAL_NORMALIZATION_ALGORITHM
+from arrayroute.standardized import StandardizedChannelsBackend
+from arrayroute.statistics import CompensatedSum
+from frontier_data.quality import CheckResult, Status, field_stats, streamed_field_stats
 from frontier_data.splits import TrajectoryFingerprint
 
 if TYPE_CHECKING:
     from frontier_data.arrays import Sample
+
+FIELD_SCAN_ALGORITHM = "c-order-compensated-field-scan-v1"
 
 # -- thresholds -----------------------------------------------------------------------------
 
@@ -319,6 +333,7 @@ class FieldScan:
     #: measured signals (sensors, SCADA): a sudden change is physics (a gust, a start), so
     #: jumps and coincidentally equal frames only warn; a stalled frame still fails
     measured: bool = False
+    normalization: dict[str, Any] | None = None
 
     @property
     def n_values(self) -> int:
@@ -385,28 +400,38 @@ def is_signal_sample(sample: Sample) -> bool:
     if not sample.is_transient or sample.kind != "grid" or int(np.prod(sample.shape)) != 1:
         return False
     names = sample.signal_names
-    return bool(names) and any(np.asarray(sample.signal(n, t=slice(0, 1))).ndim == 2 for n in names)
+    return bool(names) and any(sample.array(f"signals/{n}").ndim == 2 for n in names)
 
 
-def signal_stack(sample: Sample) -> tuple[np.ndarray, list[str]]:
-    """``(T, C)`` float64 of every temporal signal of a signal sample, standardised per channel
-    over the sample (no channel dominates the step norms), and the channel names."""
-    parts, names = [], []
+def signal_reader(
+    sample: Sample, *, workspace_bytes: int = 32 << 20,
+) -> tuple[ArrayReader, list[str], dict[str, Any]]:
+    """Fit finite channel statistics, then read standardized signals lazily in source order."""
+    sources, names, source_names = [], [], []
     for n in sample.signal_names:
-        a = np.asarray(sample.signal(n), dtype=np.float64)
+        a = sample.array(f"signals/{n}")
         if a.ndim != 2:
             continue
-        parts.append(a)
+        sources.append(sample._reader(a))
+        source_names.append(n)
         names += [n] if a.shape[1] == 1 else [f"{n}_{i}" for i in range(a.shape[1])]
-    x = np.concatenate(parts, axis=1)
-    mu = np.nanmean(x, axis=0)
-    sd = np.nanstd(x, axis=0)
-    return (x - mu) / np.where(sd > 0, sd, 1.0), names
+    backend = StandardizedChannelsBackend(
+        sources, workspace_bytes=workspace_bytes, source_stats=sample.read_stats,
+    )
+    details = {
+        "algorithm": SIGNAL_NORMALIZATION_ALGORITHM, "sources": source_names,
+        "channels": names, "parameters": [asdict(p) for p in backend.parameters],
+        "workspace_bytes": workspace_bytes, "finite_policy": "exclude_nan_and_infinity",
+        "fingerprint_scope": "native_source_bytes_during_fitting",
+    }
+    return ArrayReader(backend, buffer_bytes=16 << 20), names, details
 
 
-def scan_signals(info: SampleInfo, steps: np.ndarray) -> FieldScan:
+def scan_signals(
+    info: SampleInfo, steps: np.ndarray, *, workspace_bytes: int = 32 << 20,
+) -> FieldScan:
     """The scan of a signal sample's standardised channel vector, named ``signals``."""
-    z, _ = signal_stack(info.sample)
+    z, _, details = signal_reader(info.sample, workspace_bytes=workspace_bytes)
     info.arrays["signals"] = z
     info.dims["signals"] = ["time", "component"]
     try:
@@ -414,6 +439,7 @@ def scan_signals(info: SampleInfo, steps: np.ndarray) -> FieldScan:
     finally:
         del info.arrays["signals"], info.dims["signals"]
     scan.measured = True
+    scan.normalization = details
     return scan
 
 
@@ -437,14 +463,27 @@ def _probe_index(n_entities: int, n: int, salt: int = 0) -> np.ndarray:
 def scan_field(
     sample: Sample | SampleInfo, name: str, steps: np.ndarray, *, velocity: bool | None = None
 ) -> FieldScan:
-    """Read ``name`` one step at a time and collect the per-step statistics. ``velocity``
-    (default: ``name`` is the sample's velocity-like field) also records ``max |u|``."""
+    """Scan fixed C-order reduction blocks within bounded I/O batches across steps.
+
+    Hashes/probes/counts are exact. Compensated block reductions have a versioned fixed
+    partition independent of storage/read budgets; they can differ in last bits from a
+    whole-frame NumPy reduction. Numeric scratch is bounded separately from reader
+    allowances and retained per-step report/probe arrays. ``velocity`` records max |u|.
+    """
     info = inspect_sample(sample)
     arr = info.arrays[name]
+    reader = (
+        arr if isinstance(arr, ArrayReader) else
+        ArrayReader(NumpyBackend(arr), buffer_bytes=64 << 20)
+        if isinstance(arr, np.ndarray) else info.sample._reader(arr)
+    )
     if velocity is None:
         velocity = info.velocity == ("field", name)
-    step_shape = tuple(int(s) for s in arr.shape[1:])
+    step_shape = reader.backend.spec.shape[1:]
     n_comp = step_shape[-1] if info.dims[name][-1:] == ["component"] and step_shape else 1
+    if n_comp * 64 > 8 << 20:
+        raise MemoryError("Field components exceed the quality-scan workspace allowance")
+    read_stats = ReadStats() if isinstance(arr, ArrayReader) else info.sample.read_stats
     n_ent = max(int(np.prod(step_shape)) // max(n_comp, 1), 1)
     n_s = int(steps.size)
     n_probe = int(np.clip(PROBE_BUDGET // max(n_s * n_comp, 1), 64, PROBE_POINTS))
@@ -467,40 +506,95 @@ def scan_field(
         probes=np.zeros((n_s, pidx.size, n_comp), dtype=np.float32),
         speed_max=np.zeros(n_s) if velocity else None,
     )
-    prev: np.ndarray | None = None
-    for j, i in enumerate(steps):
-        raw = np.ascontiguousarray(arr[int(i)])
-        scan.hashes.append(hashlib.blake2b(memoryview(raw).cast("B"), digest_size=8).hexdigest())
-        a = raw.astype(np.float64).reshape(n_ent, n_comp)
-        finite = np.isfinite(a)
-        n_bad = int(a.size - np.count_nonzero(finite))
-        if n_bad:
-            scan.non_finite[j] = n_bad
-            n_nan = int(np.isnan(a).sum())
-            scan.n_nan += n_nan
-            scan.n_inf += n_bad - n_nan
-            good = a[finite]
-            a = np.where(finite, a, 0.0)
+    sources = [
+        OrderedSelection.create(reader, (int(i), *(slice(None) for _ in step_shape))) for i in steps
+    ]
+    block_rows = min(65536, max(1, (8 << 20) // (64 * n_comp)))
+    sums = [CompensatedSum() for _ in steps]
+    squares = [CompensatedSum() for _ in steps]
+    deltas = [CompensatedSum() for _ in range(max(0, n_s - 1))]
+    digests = [hashlib.blake2b(digest_size=8) for _ in steps]
+    scan.leak_first = np.zeros((lidx.size, n_comp), dtype=np.float64).reshape(-1)
+    scan.leak_last = scan.leak_first.copy()
+    # I/O batches may vary with the reader allowance; reduction leaves never do.
+    io_bytes = min(16 << 20, reader.buffer_bytes // 2)
+    io_rows = max(
+        block_rows, (io_bytes // (n_comp * max(8, reader.backend.dtype.itemsize)))
+        // block_rows * block_rows
+    )
+    def frames(first_entity: int, last_entity: int):
+        if n_ent == 1:
+            row_bytes = n_comp * reader.backend.dtype.itemsize
+            batch_rows = max(1, (reader.buffer_bytes // 2) // max(1, row_bytes))
+            for first in range(0, n_s, batch_rows):
+                batch = read_rows(
+                    reader, steps[first:first + batch_rows].tolist(), stats=read_stats,
+                )
+                for offset in range(len(batch)):
+                    yield first + offset, batch[offset].reshape(-1)
+                del batch
         else:
-            good = a
-        if good.size:
-            ss = float(np.einsum("ij,ij->", a, a))
-            scan.norm[j] = math.sqrt(ss)
-            scan.mean[j] = float(a.sum()) / good.size
-            scan.rms[j] = math.sqrt(ss / good.size)
-            scan.vmin[j] = float(good.min())
-            scan.vmax[j] = float(good.max())
-        if scan.speed_max is not None:
-            scan.speed_max[j] = float(np.sqrt(np.einsum("ij,ij->i", a, a).max()))
-        scan.probes[j] = a[pidx]
-        if j == 0:
-            scan.leak_first = a[lidx].reshape(-1).copy()
-        if j == n_s - 1:
-            scan.leak_last = a[lidx].reshape(-1).copy()
-        if prev is not None:
-            d = a - prev
-            scan.dnorm[j - 1] = math.sqrt(float(np.einsum("ij,ij->", d, d)))
-        prev = a
+            for index, source in enumerate(sources):
+                yield index, read_flat(
+                    source, first_entity * n_comp, last_entity * n_comp, read_stats, None,
+                )
+
+    with DigestPipeline(buffer_bytes=io_rows * n_comp * reader.backend.dtype.itemsize) as hashing:
+        for outer in range(0, n_ent, io_rows):
+            end = min(n_ent, outer + io_rows)
+            prev: np.ndarray | None = None
+            for j, raw in frames(outer, end):
+                hashing.update(digests[j], raw)
+                current = raw.astype(np.float64).reshape(end - outer, n_comp)
+                del raw
+                for start in range(outer, end, block_rows):
+                    stop = min(end, start + block_rows)
+                    p0, p1 = np.searchsorted(pidx, [start, stop])
+                    l0, l1 = np.searchsorted(lidx, [start, stop])
+                    a = current[start - outer : stop - outer]
+                    finite = np.isfinite(a)
+                    n_bad = int(a.size - np.count_nonzero(finite))
+                    if n_bad:
+                        scan.non_finite[j] += n_bad
+                        n_nan = int(np.isnan(a).sum())
+                        scan.n_nan += n_nan
+                        scan.n_inf += n_bad - n_nan
+                        good = a[finite]
+                        a[~finite] = 0.0
+                    else:
+                        good = a
+                    if good.size:
+                        squares[j].add(float(np.einsum("ij,ij->", a, a)))
+                        sums[j].add(float(a.sum()))
+                        lo, hi = float(good.min()), float(good.max())
+                        scan.vmin[j] = lo if np.isnan(scan.vmin[j]) else min(scan.vmin[j], lo)
+                        scan.vmax[j] = hi if np.isnan(scan.vmax[j]) else max(scan.vmax[j], hi)
+                    if scan.speed_max is not None:
+                        scan.speed_max[j] = max(
+                            scan.speed_max[j], float(np.sqrt(np.einsum("ij,ij->i", a, a).max()))
+                        )
+                    scan.probes[j, p0:p1] = a[pidx[p0:p1] - start]
+                    if j == 0:
+                        scan.leak_first.reshape(-1, n_comp)[l0:l1] = a[lidx[l0:l1] - start]
+                    if j == n_s - 1:
+                        scan.leak_last.reshape(-1, n_comp)[l0:l1] = a[lidx[l0:l1] - start]
+                    if prev is not None:
+                        d = a - prev[start - outer : stop - outer]
+                        deltas[j - 1].add(float(np.einsum("ij,ij->", d, d)))
+                        del d
+                    del finite, good, a
+                prev = current
+                del current
+            del prev
+    scan.hashes = [digest.hexdigest() for digest in digests]
+    for j in range(n_s):
+        n_good = n_ent * n_comp - int(scan.non_finite[j])
+        if n_good:
+            scan.norm[j] = math.sqrt(squares[j].value)
+            scan.mean[j] = sums[j].value / n_good
+            scan.rms[j] = math.sqrt(squares[j].value / n_good)
+        if j:
+            scan.dnorm[j - 1] = math.sqrt(deltas[j - 1].value)
     return scan
 
 
@@ -876,7 +970,8 @@ def _median_dt(times: np.ndarray | None) -> float | None:
 
 
 def check_cfl(
-    sample: Sample | SampleInfo, scans: Sequence[FieldScan], times: np.ndarray | None = None
+    sample: Sample | SampleInfo, scans: Sequence[FieldScan], times: np.ndarray | None = None,
+    *, statistics_workspace_bytes: int = 32 << 20,
 ) -> CheckResult:
     """Saved-step CFL number ``|u| dt / dx``: ``dt`` is the time between two *stored* frames
     (not the solver step), ``dx`` the characteristic spacing. Large values mean the flow moves
@@ -896,6 +991,7 @@ def check_cfl(
         return CheckResult(name, "skip", {"reason": "no spacing / connectivity"})
     dx, how = spacing
     source, vname = vel
+    statistics: dict[str, Any] = {}
     if source == "field":
         scan = next((s for s in scans if s.name == vname), None)
         if scan is None or scan.speed_max is None:
@@ -904,12 +1000,25 @@ def check_cfl(
         speed = np.sqrt((scan.probes.astype(np.float64) ** 2).sum(axis=-1))
         u_p99 = float(np.percentile(speed, 99))
     else:
-        arr = sample.static(vname) if source == "static" else sample.field(vname)
-        speed = np.sqrt((np.asarray(arr, dtype=np.float64) ** 2).sum(axis=-1)).reshape(-1)
-        speed = speed[np.isfinite(speed)]
-        if speed.size == 0:
+        arr = sample.array(f"static/{vname}" if source == "static" else vname)
+        magnitude = VectorMagnitudeBackend(sample._reader(arr), source_stats=sample.read_stats)
+        summary = finite_statistics(
+            ArrayReader(magnitude, buffer_bytes=8 << 20), quantiles=(0.99,),
+            workspace_bytes=statistics_workspace_bytes,
+        )
+        if not summary.count:
             return CheckResult(name, "skip", {"reason": f"{vname} has no finite values"})
-        u_max, u_p99 = float(speed.max()), float(np.percentile(speed, 99))
+        u_max, u_p99 = summary.maximum, summary.quantiles[0]
+        statistics = {
+            "magnitude_algorithm": magnitude.algorithm,
+            "magnitude_reduction": magnitude.reduction,
+            "statistics_algorithm": summary.algorithm,
+            "percentile_scope": "full_selection", "percentile_method": "linear",
+            "finite_count": summary.count, "passes": summary.passes,
+            "magnitude_bytes_sha256": summary.source_sha256,
+            "statistics_workspace_bytes": statistics_workspace_bytes,
+            "magnitude_workspace_bytes": magnitude.workspace_bytes,
+        }
     cfl_max, cfl_p99 = u_max * dt / dx, u_p99 * dt / dx
     detail: dict[str, Any] = {
         "velocity_field": vname,
@@ -923,6 +1032,8 @@ def check_cfl(
         "cfl_p99": cfl_p99,
         "regime": "ok",
     }
+    if statistics:
+        detail["statistics"] = statistics
     status: Status = "pass"
     if not math.isfinite(cfl_p99):
         return CheckResult(name, "skip", {**detail, "reason": "non-finite velocity"})
@@ -1145,12 +1256,17 @@ def check_spectra(
     vort_arr = info.arrays[vort] if vort is not None else None
 
     def spectra_at(step: int) -> tuple[np.ndarray, np.ndarray | None]:
-        u = np.asarray(target_arr[step])[sl]
+        u = info.sample._reader(target_arr).read(
+            (step, *sl, slice(None)), stats=info.sample.read_stats
+        )
         power, hats = grid.power(u)
         energy = 0.5 * grid.shells(power)
         ens: np.ndarray | None = None
         if vort_arr is not None:
-            ens = 0.5 * grid.shells(grid.power(np.asarray(vort_arr[step])[sl])[0])
+            v = info.sample._reader(vort_arr).read(
+                (step, *sl, slice(None)), stats=info.sample.read_stats
+            )
+            ens = 0.5 * grid.shells(grid.power(v)[0])
         elif derive_enstrophy:
             kx = grid.angular[0][:, None]
             ky = grid.angular[1][None, :]
@@ -1559,6 +1675,7 @@ def transient_sample_pass(
     parameters: dict[str, float] | None = None,
     series_points: int = SERIES_MAX_POINTS,
     max_scan_steps: int = MAX_SCAN_STEPS,
+    statistics_workspace_bytes: int = 32 << 20,
 ) -> TransientSampleResult:
     """Run every per-sample check on a v1.1 sample of any kind (steady samples only get
     ``nan_inf_per_step`` and field statistics) and collect the series for the report."""
@@ -1568,6 +1685,7 @@ def transient_sample_pass(
     fields: dict[str, dict[str, float]] = {}
     shapes: dict[str, list[int]] = {}
     other_bad: dict[str, int] = {}
+    summaries: dict[str, dict[str, Any]] = {}
     scans: list[FieldScan] = []
     stride = 1
     signal = transient and is_signal_sample(sample)
@@ -1581,33 +1699,47 @@ def transient_sample_pass(
             fields[fname] = _scan_field_stats(scan)
             shapes[fname] = [int(v) for v in arr.shape[1:]]
         else:
-            data = np.asarray(arr[...])
-            fields[fname] = field_stats(data)
-            shapes[fname] = [int(v) for v in data.shape]
-            other_bad[fname] = int((~np.isfinite(data)).sum())
+            fields[fname], summaries[fname] = streamed_field_stats(
+                sample._reader(arr), stats=sample.read_stats,
+                workspace_bytes=statistics_workspace_bytes,
+            )
+            shapes[fname] = [int(v) for v in arr.shape]
+            other_bad[fname] = int(fields[fname]["n_nan"] + fields[fname]["n_inf"])
     for sname in info.static_names:
-        data = sample.static(sname)
-        if data.dtype.kind == "f":
-            other_bad[f"static/{sname}"] = int((~np.isfinite(data)).sum())
+        arr = sample.array(f"static/{sname}")
+        if arr.dtype.kind in "biuf":
+            other_bad[f"static/{sname}"] = sum(
+                count_nonfinite(sample._reader(arr), stats=sample.read_stats)
+            )
     if "points" in sample.group and sample.kind != "grid":
-        other_bad["points"] = int((~np.isfinite(sample.points())).sum())
+        other_bad["points"] = sum(
+            count_nonfinite(sample._reader(sample.group["points"]), stats=sample.read_stats)
+        )
 
     float_fields = sorted(n for n in info.names if np.dtype(info.arrays[n].dtype).kind == "f")
     if signal:
         # the state of a signal sample is its channels; the grid fields only describe them
         steps, st = scan_steps(sample.n_steps, max_scan_steps)
         stride = max(stride, st)
-        scans.insert(0, scan_signals(info, steps))
+        scans.insert(0, scan_signals(info, steps, workspace_bytes=statistics_workspace_bytes))
         for n in sample.signal_names:
-            data = np.asarray(sample.signal(n))
-            fields[f"signals/{n}"] = field_stats(data)
-            shapes[f"signals/{n}"] = [int(v) for v in data.shape[1:]]
-            other_bad[f"signals/{n}"] = int((~np.isfinite(data)).sum())
+            arr = sample.array(f"signals/{n}")
+            key = f"signals/{n}"
+            fields[key], summaries[key] = streamed_field_stats(
+                sample._reader(arr), stats=sample.read_stats,
+                workspace_bytes=statistics_workspace_bytes,
+            )
+            shapes[key] = [int(v) for v in arr.shape[1:]]
+            other_bad[key] = int(fields[key]["n_nan"] + fields[key]["n_inf"])
         float_fields = ["signals"]
     checks: list[CheckResult] = [
         check_nan_inf_per_step(scans, other_bad, stride),
         check_predictable_fields(float_fields, scans if transient else None),
     ]
+    if summaries:
+        checks[0].detail["field_statistics"] = summaries
+    if signal:
+        checks[0].detail["signal_normalization"] = scans[0].normalization
     n_steps = int(len(times)) if times is not None else 1
     dt = _median_dt(times)
     result = TransientSampleResult(
@@ -1630,7 +1762,7 @@ def transient_sample_pass(
     stationarity = check_stationarity(scans)
     spectra, spectrum_series = check_spectra(info, scans)
     subsampling = check_temporal_subsampling(scans, n_steps)
-    cfl = check_cfl(info, scans, times)
+    cfl = check_cfl(info, scans, times, statistics_workspace_bytes=statistics_workspace_bytes)
     checks += [continuity, cfl, stationarity, spectra, check_conservation(scans), subsampling]
     for c in checks:
         c.detail = _clean(c.detail)
@@ -1670,6 +1802,7 @@ def transient_sample_pass(
             "group": group,
             "fields": [s.name for s in scans],
             "scan_stride": stride,
+            "field_scan_algorithm": FIELD_SCAN_ALGORITHM,
             "stationarity": result.stationarity,
             "burn_in": result.burn_in,
             "n_eff": stationarity.detail.get("n_eff_min"),

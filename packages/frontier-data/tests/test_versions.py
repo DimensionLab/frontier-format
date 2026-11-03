@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -43,9 +46,16 @@ def _scale_field(root: Path, sid: str, factor: float) -> None:
     s = Dataset(root).sample(sid)
     arr = s.array("p")
     data = np.asarray(arr[...]) * factor
+    chunk_key_encoding = arr.metadata.to_dict()["chunk_key_encoding"]
     g: Any = zarr.open_group(str(s.store_path), mode="r+")
     shutil.rmtree(s.store_path / "fields" / "p")
-    a = g["fields"].create_array("p", shape=data.shape, dtype=data.dtype, chunks=arr.chunks)
+    a = g["fields"].create_array(
+        "p",
+        shape=data.shape,
+        dtype=data.dtype,
+        chunks=arr.chunks,
+        chunk_key_encoding=chunk_key_encoding,
+    )
     a[...] = data
     a.attrs["dims"] = arr.attrs["dims"]
 
@@ -81,6 +91,92 @@ def test_version_id_is_content_addressed(ds: Path, tmp_path: Path) -> None:
     copy = tmp_path / "copy"
     shutil.copytree(ds, copy, ignore=shutil.ignore_patterns(".frontier"))
     assert VersionStore(copy).init().id == v0.id
+
+
+def test_interrupted_intern_does_not_add_staging_files_to_retry(ds: Path, monkeypatch) -> None:
+    import frontier_data.versions as versions
+
+    store = VersionStore(ds)
+    if not store._can_hardlink():
+        pytest.skip("requires hardlink support")
+    expected = store.scan()
+    replace = versions.replace_file
+    interrupted = False
+
+    def fail_replacement(src, dst):
+        nonlocal interrupted
+        if not interrupted and Path(dst).is_relative_to(ds / "samples"):
+            interrupted = True
+            raise OSError("injected interruption after staging a hardlink")
+        return replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(versions, "replace_file", fail_replacement)
+        with pytest.raises(OSError, match="injected interruption"):
+            store.init()
+    assert interrupted
+    assert store.scan() == expected
+    retried = VersionStore(ds)
+    version = retried.init()
+    assert retried.flatten(version) == expected
+    assert retried.status().clean
+
+
+def test_process_exit_during_intern_keeps_staging_out_of_versions(ds: Path) -> None:
+    store = VersionStore(ds)
+    if not store._can_hardlink():
+        pytest.skip("requires hardlink support")
+    expected = store.scan()
+    child = subprocess.run(
+        [sys.executable, "-c", """
+import os
+import sys
+from pathlib import Path
+import frontier_data.versions as versions
+root = Path(sys.argv[1])
+replace = versions.replace_file
+def exit_during_replace(src, dst):
+    if Path(dst).is_relative_to(root / 'samples'):
+        os._exit(73)
+    return replace(src, dst)
+versions.replace_file = exit_during_replace
+versions.VersionStore(root).init()
+""", str(ds)],
+        timeout=30,
+        check=False,
+    )
+    assert child.returncode == 73
+    retried = VersionStore(ds)
+    assert retried.scan() == expected
+    version = retried.init()
+    assert retried.flatten(version) == expected
+    assert retried.status().clean
+
+
+@pytest.mark.parametrize("error", [errno.ENOENT, errno.EXDEV, errno.EPERM])
+def test_existing_objects_can_be_copied_when_hardlink_is_rejected(ds: Path, monkeypatch, error):
+    store = VersionStore(ds)
+    if not store._can_hardlink():
+        pytest.skip("requires hardlink support for initial probe")
+    expected = store.scan()
+    link = os.link
+    rejected = []
+
+    def reject_object_link(src, dst, **kwargs):
+        if Path(src).is_relative_to(store.objects):
+            rejected.append(str(src))
+            raise OSError(error, "injected filesystem hardlink rejection", str(src))
+        return link(src, dst, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", reject_object_link)
+        version = store.init()
+    assert rejected
+    assert store.flatten(version) == expected
+    assert store.status().clean
+    for rel, entry in expected.items():
+        assert (ds / rel).read_bytes() == store.object_path(entry.hash).read_bytes()
+        assert not (store.object_path(entry.hash).stat().st_mode & 0o222)
 
 
 def test_diff_revert_lineage_gc(ds: Path) -> None:
@@ -268,3 +364,41 @@ def test_revert_without_any_gate_tag_says_no_version_carries_it(ds: Path) -> Non
     assert not out["train_ready"] and out["tagged"] is None
     assert "no version carries the tag" in out["hint"] and "prep.quality.gate" in out["hint"]
     assert "train-ready" not in vs.tags()
+
+
+@pytest.mark.parametrize('engine', ['zarr-python', 'tensorstore', 'zarrista'])
+def test_diff_full_change_counts_with_small_percentile_sample(ds, engine):
+    vs = VersionStore(ds)
+    before = vs.init()
+    _scale_field(ds, 'case_1', 3.)
+    after = vs.commit('scale')
+    assert after is not None
+    result = vs.diff(before.id, after.id, percentile_samples=2, read_engine=engine)
+    arrays = result['samples']['modified']['case_1']['arrays']
+    assert 'mesh.zarr/fields' not in arrays
+    result = arrays['mesh.zarr/fields/p']
+    assert result['n_changed'] == 200
+    assert result['comparison_scope'] == 'full_array'
+    assert result['before']['percentile_scope'] == 'deterministic_sample'
+    assert result['before']['percentile_sample_count'] == 2
+    assert result['rel_l2_diff'] == pytest.approx(2., rel=1e-6)
+
+
+def test_diff_cli_declares_percentile_sampling(ds):
+    from typer.testing import CliRunner
+
+    from frontier_data.cli_versions import versions_app
+
+    vs = VersionStore(ds)
+    before = vs.init()
+    _scale_field(ds, 'case_1', 2.)
+    vs.commit('scale')
+    result = CliRunner().invoke(versions_app, ['diff', str(ds), '--a', before.id,
+                               '--percentile-samples', '2', '--read-buffer-mib', '2', '--json'])
+    assert result.exit_code == 0, result.output
+    output = json.loads(result.output)
+    field = output['samples']['modified']['case_1']['arrays']['mesh.zarr/fields/p']
+    assert field['n_changed'] == 200
+    assert field['before']['percentile_scope'] == 'deterministic_sample'
+    invalid = CliRunner().invoke(versions_app, ['diff', str(ds), '--percentile-samples', '0'])
+    assert invalid.exit_code != 0

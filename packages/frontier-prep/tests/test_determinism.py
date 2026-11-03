@@ -4,6 +4,7 @@ output version, with one worker and with three, and twice in a row."""
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -44,7 +45,9 @@ RECIPE = Recipe(
         Step(op="prep.time.drop_duplicate_frames", params={}),
         Step(op="prep.time.subsample", params={"stride": 2}),
         Step(op="prep.fields.outlier_detect", params={"spatial": False}),
-        Step(op="prep.dataset.split", params={"strategy": "random", "seed": 3}),
+        Step(op="prep.dataset.split", params={
+            "strategy": "random", "seed": 3, "calibration_fraction": 1 / 6,
+        }),
         Step(op="prep.fields.normalize", params={}),
         Step(op="prep.dataset.coverage", params={"n_suggest": 2}),
     ],
@@ -68,6 +71,9 @@ def test_recipe_is_bitwise_reproducible(tmp_path: Path) -> None:
     vc = _run(c, workers=1)
     assert va == vb == vc, (va, vb, vc)
     assert len(va) == len(RECIPE.steps)
+    manifest = json.loads((a / "manifest.json").read_text())
+    assert len(manifest["splits"]["calibration"]) == 1
+    assert len(manifest["splits"]["train"]) == 3
     # the version chain is intact and the baseline matches across copies
     assert VersionStore(a).version("baseline").id == VersionStore(b).version("baseline").id
 

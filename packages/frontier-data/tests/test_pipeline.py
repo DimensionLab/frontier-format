@@ -2,14 +2,42 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
 import frontier_data.nodes  # noqa: F401  (registers built-ins)
+from frontier_data import ahmedml
 from frontier_data.dataset import Dataset
 from frontier_data.pipeline import REGISTRY, Node, Pipeline, PipelineEvent, PipelineRunner, register
+
+
+def test_local_source_preserves_archive_and_hashes_actual_files(tmp_path: Path) -> None:
+    raw = tmp_path / "archive"
+    cached = {}
+    for role, relative in ahmedml.run_files(1).items():
+        path = raw / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"local {role}".encode())
+        cached[relative] = {
+            "size": path.stat().st_size,
+            "mtime": path.stat().st_mtime,
+            "sha256": "0" * 64,
+        }
+    (raw / "provenance.json").write_text(json.dumps(cached))
+    before = {p.relative_to(raw): p.read_bytes() for p in raw.rglob("*") if p.is_file()}
+    pipeline = Pipeline(name="local-archive")
+    pipeline.add("source", "local_source", runs="1", raw_dir=str(raw))
+    result = PipelineRunner(workers=1).run(pipeline)
+    assert result.ok, result.errors
+    after = {p.relative_to(raw): p.read_bytes() for p in raw.rglob("*") if p.is_file()}
+    assert after == before
+    for record in result.items[0]["provenance"]:
+        path = raw / record["repo_path"]
+        assert record["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert record["url"] == path.resolve().as_uri()
 
 
 def test_pipeline_json_roundtrip(tmp_path: Path) -> None:
@@ -68,6 +96,8 @@ def test_synthetic_end_to_end(tmp_path: Path, executor: str, workers: int) -> No
     assert any(e.node_id == "quality" and e.status == "done" for e in events)
     ds = Dataset(out)
     assert len(ds) == 5
+    assert ds.manifest.source == {}
+    assert ds.manifest.license is None
     assert ds.manifest.pipeline == "pipeline.json" and (out / "pipeline.json").exists()
     assert ds.manifest.split_strategy is not None
     assert ds.manifest.split_strategy["name"] == "parameter_holdout"
@@ -79,6 +109,29 @@ def test_synthetic_end_to_end(tmp_path: Path, executor: str, workers: int) -> No
     assert m.lod_levels == [0, 2] and "2" in m.lod_stats
     # every sample stores levels 0 and 2 as the contract requires
     assert all(set(s.lod_levels) >= {0, 2} for s in ds.manifest.samples)
+
+
+def test_sink_preserves_explicit_dataset_attribution(tmp_path: Path) -> None:
+    pipeline = Pipeline(name="attributed-dataset")
+    pipeline.add("source", "synthetic_source", n=1, subdivisions=2)
+    pipeline.add("read", "vtk_reader", ["source"])
+    pipeline.add(
+        "sink",
+        "dataset_sink",
+        ["read"],
+        out_dir=str(tmp_path / "out"),
+        source={"origin": "qualification fixture"},
+        license="CC0-1.0",
+        citation="https://example.test/source",
+        hub_id="fixture",
+    )
+    result = PipelineRunner(workers=1).run(pipeline)
+    assert result.ok, result.errors
+    manifest = Dataset(tmp_path / "out").manifest
+    assert manifest.source == {"origin": "qualification fixture"}
+    assert manifest.license == "CC0-1.0"
+    assert manifest.citation == "https://example.test/source"
+    assert manifest.hub_id == "fixture"
 
 
 def test_item_error_is_reported(tmp_path: Path) -> None:

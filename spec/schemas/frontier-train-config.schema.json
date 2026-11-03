@@ -257,6 +257,35 @@
           "title": "Pin Memory",
           "type": "boolean"
         },
+        "read_engine": {
+          "default": "zarr-python",
+          "enum": [
+            "zarr-python",
+            "tensorstore",
+            "zarrista"
+          ],
+          "title": "Read Engine",
+          "type": "string"
+        },
+        "read_buffer_mib": {
+          "default": 512,
+          "minimum": 1,
+          "title": "Read Buffer Mib",
+          "type": "integer"
+        },
+        "read_cache_mib": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Read Cache Mib",
+          "type": "integer"
+        },
+        "read_threads": {
+          "default": 1,
+          "maximum": 256,
+          "minimum": 1,
+          "title": "Read Threads",
+          "type": "integer"
+        },
         "cache_samples": {
           "default": true,
           "title": "Cache Samples",
@@ -766,7 +795,8 @@
           "type": "boolean"
         },
         "deterministic": {
-          "default": false,
+          "default": true,
+          "description": "Require deterministic PyTorch operations; unsupported operations fail. Exact replay requires the same inputs, ordering, software and hardware. False explicitly permits nondeterministic execution.",
           "title": "Deterministic",
           "type": "boolean"
         },
@@ -810,6 +840,74 @@
         "at_epoch"
       ],
       "title": "UnfreezeStep",
+      "type": "object"
+    },
+    "FeedbackConfig": {
+      "description": "Physical bounds and phase support applied identically during training and serving.",
+      "properties": {
+        "bounds": {
+          "additionalProperties": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "title": "Bounds",
+          "type": "object"
+        },
+        "gates": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FeedbackGate"
+          },
+          "title": "Gates",
+          "type": "object"
+        },
+        "domain_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Domain Field"
+        },
+        "domain_zero_fields": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Domain Zero Fields",
+          "type": "array"
+        }
+      },
+      "title": "FeedbackConfig",
+      "type": "object"
+    },
+    "FeedbackGate": {
+      "properties": {
+        "field": {
+          "title": "Field",
+          "type": "string"
+        },
+        "minimum": {
+          "title": "Minimum",
+          "type": "number"
+        }
+      },
+      "required": [
+        "field",
+        "minimum"
+      ],
+      "title": "FeedbackGate",
       "type": "object"
     },
     "ForecastEvalConfig": {
@@ -877,15 +975,48 @@
       "title": "LeadConfig",
       "type": "object"
     },
+    "PrescribedSolidConfig": {
+      "additionalProperties": false,
+      "description": "Freeze selected grid fields at forecast-origin values where occupancy is exactly 1.\n\nThis explicitly assumes time-independent values inside fully solid cells. It is not\na no-slip condition: initial physical values, including nonzero ones, are preserved.\nMixed cells and auxiliary outputs remain predicted. No future observations are used.",
+      "properties": {
+        "mode": {
+          "const": "freeze_initial",
+          "default": "freeze_initial",
+          "title": "Mode",
+          "type": "string"
+        },
+        "solid_field": {
+          "minLength": 1,
+          "title": "Solid Field",
+          "type": "string"
+        },
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Fields",
+          "type": "array"
+        }
+      },
+      "required": [
+        "solid_field",
+        "fields"
+      ],
+      "title": "PrescribedSolidConfig",
+      "type": "object"
+    },
     "RolloutEvalConfig": {
       "properties": {
         "rollout_steps": {
           "default": 32,
+          "minimum": 1,
           "title": "Rollout Steps",
           "type": "integer"
         },
         "horizon_threshold": {
           "default": 0.2,
+          "exclusiveMinimum": 0,
           "title": "Horizon Threshold",
           "type": "number"
         },
@@ -924,9 +1055,129 @@
             }
           ],
           "default": null
+        },
+        "selection_metric": {
+          "default": "field",
+          "enum": [
+            "field",
+            "spatial_state",
+            "gradient",
+            "q"
+          ],
+          "title": "Selection Metric",
+          "type": "string"
+        },
+        "require_full_horizon": {
+          "default": false,
+          "title": "Require Full Horizon",
+          "type": "boolean"
         }
       },
       "title": "RolloutEvalConfig",
+      "type": "object"
+    },
+    "SpatialLossConfig": {
+      "additionalProperties": false,
+      "description": "Supervised derivative matching on uniform grids, in physical dataset units.",
+      "properties": {
+        "gradient_weight": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Gradient Weight",
+          "type": "number"
+        },
+        "gradient_fields": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gradient Fields"
+        },
+        "q_weight": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Q Weight",
+          "type": "number"
+        },
+        "velocity_field": {
+          "default": "velocity",
+          "title": "Velocity Field",
+          "type": "string"
+        },
+        "solid_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Solid Field"
+        },
+        "solid_threshold": {
+          "default": 0.0,
+          "title": "Solid Threshold",
+          "type": "number"
+        },
+        "regions": {
+          "items": {
+            "$ref": "#/$defs/SpatialRegion"
+          },
+          "title": "Regions",
+          "type": "array"
+        },
+        "reference_floor": {
+          "default": 1e-06,
+          "exclusiveMinimum": 0.0,
+          "title": "Reference Floor",
+          "type": "number"
+        }
+      },
+      "title": "SpatialLossConfig",
+      "type": "object"
+    },
+    "SpatialRegion": {
+      "additionalProperties": false,
+      "description": "Axis-aligned box in dataset coordinates; overlapping multipliers use their maximum.",
+      "properties": {
+        "bounds": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "title": "Bounds",
+          "type": "array"
+        },
+        "weight": {
+          "default": 4.0,
+          "minimum": 1.0,
+          "title": "Weight",
+          "type": "number"
+        }
+      },
+      "required": [
+        "bounds"
+      ],
+      "title": "SpatialRegion",
       "type": "object"
     },
     "TransientDataConfig": {
@@ -1022,12 +1273,49 @@
         },
         "batch_size": {
           "default": 8,
+          "minimum": 1,
           "title": "Batch Size",
           "type": "integer"
         },
+        "batch_read": {
+          "default": "individual",
+          "description": "Read windows separately, deduplicate frames within a minibatch, or also combine adjacent reads. Adaptive combines only overlapping windows. Benchmark on the real layout; batching is not always faster. Keeps sample order and random choices unchanged.",
+          "enum": [
+            "individual",
+            "deduplicate",
+            "coalesce",
+            "adaptive"
+          ],
+          "title": "Batch Read",
+          "type": "string"
+        },
+        "batch_read_min_reuse": {
+          "default": 0.25,
+          "description": "Minimum fraction of repeated frames for adaptive batch reads, per trajectory and rank. An overlap heuristic, not a latency guarantee. Zero still requires shared frames; one disables combining finite batches.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Batch Read Min Reuse",
+          "type": "number"
+        },
+        "loader_backend": {
+          "default": "torch",
+          "enum": [
+            "torch",
+            "ordered"
+          ],
+          "title": "Loader Backend",
+          "type": "string"
+        },
         "num_workers": {
           "default": 0,
+          "minimum": 0,
           "title": "Num Workers",
+          "type": "integer"
+        },
+        "prefetch_factor": {
+          "default": 2,
+          "minimum": 1,
+          "title": "Prefetch Factor",
           "type": "integer"
         },
         "pin_memory": {
@@ -1035,10 +1323,87 @@
           "title": "Pin Memory",
           "type": "boolean"
         },
+        "pin_buffer_mib": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Queued pinned tensor storage per ordered loader in MiB; excludes unpinned reader outputs, allocator overhead and consumer-retained batches. Requires pin_memory; active only on CUDA.",
+          "title": "Pin Buffer Mib"
+        },
         "cache": {
           "default": true,
           "title": "Cache",
           "type": "boolean"
+        },
+        "cache_mib": {
+          "default": 256,
+          "minimum": 0,
+          "title": "Cache Mib",
+          "type": "integer"
+        },
+        "read_engine": {
+          "default": "zarr-python",
+          "enum": [
+            "zarr-python",
+            "tensorstore",
+            "zarrista"
+          ],
+          "title": "Read Engine",
+          "type": "string"
+        },
+        "normalization_engine": {
+          "default": "numpy",
+          "description": "Engine applying recorded float32 channel statistics. NumExpr requires the expressions extra; set NUMEXPR_NUM_THREADS before process startup. The pool is shared by threads within each process, not across ranks.",
+          "enum": [
+            "numpy",
+            "numexpr"
+          ],
+          "title": "Normalization Engine",
+          "type": "string"
+        },
+        "normalization_placement": {
+          "default": "reader",
+          "description": "Normalize training windows in CPU readers or on the selected training device after transfer. Device placement uses float32 PyTorch operations; record and validate this choice when comparing or resuming runs.",
+          "enum": [
+            "reader",
+            "device"
+          ],
+          "title": "Normalization Placement",
+          "type": "string"
+        },
+        "read_buffer_mib": {
+          "default": 512,
+          "minimum": 1,
+          "title": "Read Buffer Mib",
+          "type": "integer"
+        },
+        "read_cache_mib": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Read Cache Mib",
+          "type": "integer"
+        },
+        "read_threads": {
+          "default": 8,
+          "minimum": 1,
+          "title": "Read Threads",
+          "type": "integer"
+        },
+        "read_resource_scope": {
+          "default": "worker",
+          "enum": [
+            "worker",
+            "loader"
+          ],
+          "title": "Read Resource Scope",
+          "type": "string"
         },
         "num_points": {
           "anyOf": [
@@ -1125,6 +1490,24 @@
           "default": null,
           "title": "Fixed Fields"
         },
+        "prescribed_solid": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrescribedSolidConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "validity_fields": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Validity Fields",
+          "type": "object"
+        },
         "synthetic": {
           "anyOf": [
             {
@@ -1179,6 +1562,42 @@
           },
           "title": "Field Weights",
           "type": "object"
+        },
+        "feedback": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FeedbackConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "spatial": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpatialLossConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "temporal_weight": {
+          "default": 0.0,
+          "description": "Adjacent predicted increment MSE weight in train delta-std units; BPTT only.",
+          "minimum": 0.0,
+          "title": "Temporal Weight",
+          "type": "number"
+        },
+        "temporal_scale_floor": {
+          "default": 0.001,
+          "description": "Minimum delta std in normalized state units for temporal increment loss.",
+          "exclusiveMinimum": 0.0,
+          "title": "Temporal Scale Floor",
+          "type": "number"
         }
       },
       "title": "TransientLossConfig",
@@ -1219,6 +1638,11 @@
           },
           "title": "Curriculum",
           "type": "array"
+        },
+        "activation_checkpointing": {
+          "default": false,
+          "title": "Activation Checkpointing",
+          "type": "boolean"
         }
       },
       "title": "UnrollConfig",

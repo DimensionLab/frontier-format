@@ -79,6 +79,7 @@
             "prep.mesh.part_ids",
             "prep.mesh.repair",
             "prep.mesh.resample",
+            "prep.mesh.taubin",
             "prep.mesh.transform",
             "prep.mesh.watertight_check",
             "prep.params.set",
@@ -523,6 +524,25 @@
             "properties": {
               "params": {
                 "$ref": "#/$defs/op_prep_mesh_resample"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "prep.mesh.taubin"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/op_prep_mesh_taubin"
               }
             }
           }
@@ -1431,10 +1451,51 @@
           "type": "boolean"
         },
         "max_steps": {
-          "default": 64,
-          "description": "Transient samples: steps used per sample (evenly spaced).",
-          "title": "Max Steps",
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Use all training steps, or sample this many evenly spaced steps.",
+          "title": "Max Steps"
+        },
+        "read_engine": {
+          "default": "zarr-python",
+          "enum": [
+            "zarr-python",
+            "tensorstore",
+            "zarrista"
+          ],
+          "title": "Read Engine",
+          "type": "string"
+        },
+        "read_buffer_mib": {
+          "default": 128,
+          "minimum": 1,
+          "title": "Read Buffer Mib",
           "type": "integer"
+        },
+        "statistics_workspace_mib": {
+          "default": 32,
+          "minimum": 1,
+          "title": "Statistics Workspace Mib",
+          "type": "integer"
+        },
+        "tensorstore_cache_mib": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Tensorstore Cache Mib",
+          "type": "integer"
+        },
+        "read_ahead": {
+          "default": true,
+          "title": "Read Ahead",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -1782,6 +1843,59 @@
       ],
       "type": "object"
     },
+    "op_prep_mesh_taubin": {
+      "title": "prep.mesh.taubin",
+      "description": "Preserves connectivity and field values. Optional boolean (N,3) point-field mask holds coordinate components after each lambda/mu pair. CPU is default; CUDA is opt-in. Smoothing changes geometry and does not recompute the simulation fields.",
+      "additionalProperties": false,
+      "properties": {
+        "backend": {
+          "default": "cpu",
+          "enum": [
+            "cpu",
+            "cuda",
+            "auto"
+          ],
+          "title": "Backend",
+          "type": "string"
+        },
+        "iterations": {
+          "default": 200,
+          "maximum": 10000,
+          "minimum": 0,
+          "title": "Iterations",
+          "type": "integer"
+        },
+        "lam": {
+          "default": 0.75,
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Lam",
+          "type": "number"
+        },
+        "mu": {
+          "default": -0.76,
+          "exclusiveMaximum": 0,
+          "minimum": -1,
+          "title": "Mu",
+          "type": "number"
+        },
+        "fixed_mask_field": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Static boolean point field (N,3); True holds that coordinate component.",
+          "title": "Fixed Mask Field"
+        }
+      },
+      "type": "object"
+    },
     "op_prep_mesh_transform": {
       "title": "prep.mesh.transform",
       "description": "",
@@ -1922,11 +2036,66 @@
       ],
       "type": "object"
     },
+    "ReadSettings": {
+      "additionalProperties": false,
+      "properties": {
+        "engine": {
+          "default": "zarr-python",
+          "title": "Engine",
+          "type": "string"
+        },
+        "read_strategy": {
+          "default": "native",
+          "title": "Read Strategy",
+          "type": "string"
+        },
+        "gather_workers": {
+          "default": 4,
+          "title": "Gather Workers",
+          "type": "integer"
+        },
+        "tensorstore_threads": {
+          "default": 1,
+          "title": "Tensorstore Threads",
+          "type": "integer"
+        },
+        "tensorstore_cache_bytes": {
+          "default": 0,
+          "title": "Tensorstore Cache Bytes",
+          "type": "integer"
+        },
+        "immutable": {
+          "default": false,
+          "title": "Immutable",
+          "type": "boolean"
+        }
+      },
+      "title": "ReadSettings",
+      "type": "object"
+    },
     "op_prep_quality_check": {
       "title": "prep.quality.check",
       "description": "",
       "additionalProperties": false,
       "properties": {
+        "statistics_workspace_mib": {
+          "default": 32,
+          "description": "Exact-statistics scratch per worker in MiB, additional to read buffers.",
+          "minimum": 4,
+          "title": "Statistics Workspace Mib",
+          "type": "integer"
+        },
+        "reader": {
+          "$ref": "#/$defs/ReadSettings",
+          "description": "ArrayRoute engine, native threads, cache and immutable-input assertion."
+        },
+        "read_buffer_mib": {
+          "default": 128,
+          "description": "Per-worker read allowance in MiB; codec, cache and numerical scratch are additional.",
+          "minimum": 1,
+          "title": "Read Buffer Mib",
+          "type": "integer"
+        },
         "mean_outlier_action": {
           "default": "fail",
           "description": "Severity of dataset-wide robust mean outliers. Use warn for measured sensor series with seasonal or operational shifts; finite-value, continuity and split checks remain blocking. The policy is recorded with each outlier assertion.",
@@ -2230,6 +2399,13 @@
           ],
           "default": null,
           "title": "Fields"
+        },
+        "normalization_workspace_mib": {
+          "default": 32,
+          "description": "Per-source signal scratch in MiB; reader buffers are additional.",
+          "minimum": 1,
+          "title": "Normalization Workspace Mib",
+          "type": "integer"
         },
         "jump_z": {
           "default": 6.0,

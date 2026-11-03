@@ -26,6 +26,7 @@ POST   /api/v1/runs/{id}/artifacts (multipart)-> {name,size,url}; GET .../artifa
 GET    /api/v1/runs/{id}/predictions          -> [{sample_id, kind, n_steps, url}]; .../predictions/{sid}/{kind,times,surface,mesh,grid,field,field-stats}
 POST   /api/v1/datasets {name,uri}            -> Dataset (reads manifest.json)
 GET    /api/v1/datasets, /api/v1/datasets/{id}, .../quality, .../samples, .../samples/{sid}/{meta,kind,times,surface,mesh,grid,field,field-stats}
+POST   /api/v1/datasets/{id}/quality-selection {ids:[...],revision} -> quality summary plus selected sample statuses (at most 200 IDs; revision from sample-page; 409 if stale)
 GET    .../samples/{sid}/topology?lod=        -> TOP1 block (and /runs/{id}/predictions/{sid}/topology): see "Typed binary frames"
 GET    .../samples/{sid}/frames?t=a-b&fields=a,b&lod=&component=  -> FRM1 block (and .../predictions/{sid}/frames)
 DELETE /api/v1/datasets/{id}                  -> {id,name,unregistered:true,files_deleted:false,path}   (files never touched)
@@ -81,6 +82,91 @@ GET    /api/v1/credentials/{id}; PUT (write-only fields); POST .../test -> {ok,i
 DELETE /api/v1/credentials/{id}               -> the row; 404 when nothing is configured; 409 when the value comes from the environment
 POST   /api/v1/credentials/{id}/oauth/start, .../oauth/poll; GET .../oauth/callback
 ```
+
+**Run and metric retries.** `POST /api/v1/runs` and
+`POST /api/v1/runs/{id}/metrics` accept a UUID `Idempotency-Key`.
+Run creation scopes the key to the requested project; metric ingestion scopes it
+to the run. Receipt insertion and data changes share one SQLite transaction.
+A repeated request returns the existing run (its current state, with status 201)
+or acknowledges the metric batch with 204, without appending metrics or incrementing
+summary counts. Reusing a key with different JSON content returns 409; an invalid
+key returns 400. JSON object key order is ignored; array order is significant.
+Empty metric batches perform no writes and do not reserve keys.
+Normal authorization still applies to every request, including replay.
+This requires migration 0027. Older servers ignore the header, so clients must
+establish server support before attempting retryable imports. Artifact transfer
+and final import publication are separate operations and are not covered by these
+receipts. `GET /api/v1/auth/config` advertises `run_request_receipts: 1`.
+The SDK's `python -m frontier.offline_upload` verifies that capability before writes,
+uses deterministic request keys, verifies artifact content and patches terminal state
+last. Partial imports are visible as pending runs; this is not an atomic transaction
+across every artifact and metric.
+
+**Job status delivery.** A worker sends a UUID in `Idempotency-Key` for each
+status update and keeps that ID across retries. A successful response is `204`
+with the same header. Completed receipts persist in SQLite and are scoped to the
+job. An accepted replay returns that acknowledgement without changing the job,
+appending logs, or applying log events again, including after a server restart.
+Reusing an ID for a different parsed payload returns `409`. Malformed or repeated
+key headers return `400`. Calls without a key are independent updates and have no
+replay protection.
+
+Upgrade the server before deploying the worker: the worker rejects a success
+response without the matching acknowledgement. Receipts are retained until the
+job is deleted. An interrupted pending receipt returns `409` with
+`status: "delivery_reconciliation_required"`; it is not automatically replayed
+because filesystem, job-state, and event effects can be partially applied. This
+is a detected recovery gap, not an atomic commit protocol.
+
+The worker saves pending updates and their IDs under
+`FRONTIER_HOME/worker-outbox/<server-url-hash>`. It writes and syncs each entry before
+sending it, and removes it only after acknowledgement. Collection continues while
+network delivery waits. The default limit is 256 MiB of serialized entries, set by
+`--outbox-max-bytes`, with a fixed limit of 65,536 entries. Integrity checks, private
+file permissions, and an exclusive owner lock protect the spool. Independent
+workers need separate `FRONTIER_HOME` directories. Changing the configured server
+URL selects a separate queue; old pending entries are retained, not sent elsewhere.
+
+On startup, the worker replays saved updates before claiming new jobs. It retains
+replay evidence until all affected jobs have terminal server states. `--once` can
+finish after replaying a completed job; failed or cancelled jobs produce a nonzero
+exit. Corrupt or incomplete spool files and unfinished server receipts require
+reconciliation. This does not resume a running training process, recover output
+still in pipes or memory at interruption, or make server side effects atomic.
+
+**Dataset directory.** `GET /api/v1/dataset-directory?limit=30&q=&project=&cursor=`
+returns `{datasets, total, next_cursor}`. Each dataset contains its ID, name, registered
+URI, creation time, root metadata, `total_samples` and `split_counts`, without sample
+records or split membership arrays. Page size is 1–100, with a 4 MiB response budget.
+Search matches literal name/ID substrings (512-byte limit); `exact_name` supports
+bounded unique-name resolution. Project scope includes owned and explicitly linked
+datasets, subject to the owning project's `datasets.read` permission.
+
+Authorization is applied before counting, row selection and pagination. Account sessions
+need explicit dataset-read grants; membership or a reference in another project does
+not confer that permission. Cursors bind the search, scope, caller and accessible
+project set. Invalid or mismatched cursors return 400. An inaccessible requested project
+returns 403. A summary too large to fit alone returns 413. Pages are a live directory,
+ordered by stable dataset ID, not an immutable multi-request snapshot: registrations
+and removals can change totals between requests. The app's Data page and dataset picker
+use this endpoint; focused picker rows load version details on demand.
+
+**Bounded dataset previews.** `GET /api/v1/datasets/{id}/sample-page?limit=12`
+returns `dataset_id`, registered `name` and `uri`, root `manifest` metadata without
+sample arrays, global `total_samples` and `split_counts`, `revision`, selected `samples`
+and their `splits`, and `next_cursor`. Pages accept 1–200 samples and enforce a 4 MiB
+serialized response budget. Use `limit=1` to choose the first sample without downloading
+the manifest. `GET /api/v1/datasets/{id}?summary=true` reads only catalog root metadata.
+Dataset cards load quality separately so an initial report import does not delay the
+sample preview. Missing evidence, loading, and failed quality checks are separate states.
+
+**Dataset quality.** `GET .../quality` returns counts, verdict, compact dataset checks,
+and the current catalog revision; its `samples` object is empty. Request per-sample
+statuses through `POST .../quality-selection`, passing IDs and the revision from
+`GET .../sample-page`. Only current dataset members are returned. An absent report
+returns 404 with `status: "quality_missing"`; other errors must not be interpreted as
+unchecked data. The server imports changed reports into a local derived index before
+answering; subsequent selections do not deserialize the complete report.
 
 **Dataset samples by version.** `GET /api/v1/datasets/{id}/version` -> `{id, version}`: the
 content version of what the dataset holds now (`c_<hash of its manifest>`); it changes

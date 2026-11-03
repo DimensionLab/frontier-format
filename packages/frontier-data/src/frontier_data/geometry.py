@@ -79,14 +79,13 @@ class GeometryProvider(Protocol):
 
 @dataclass
 class AhmedBody:
-    """The Ahmed reference body: a box with a rounded nose and a slanted rear, standing on
-    stilts. Parameters: the slant angle of the rear upper surface, the taper of the rear
+    """An Ahmed-like box with a flat nose and a slanted rear, above a ground plane.
+    No rounded front or support stilts are generated. Parameters: rear slant, taper of the rear
     sides, the body height, the length, the width and the ground clearance. Metres.
 
-    The body is the standard shape of automotive aerodynamics (Ahmed, Ramm and Faltin,
-    1984): 1.044 m long, 0.389 m wide, 0.288 m high, rear slant 0.222 m long. Its drag
-    depends strongly on the slant angle, which is what makes it the example for shape
-    optimisation."""
+    Default dimensions follow the Ahmed reference body's proportions. This simplified
+    mesh is not the original reference geometry or an AhmedML CAD reconstruction.
+    Models trained on rounded AhmedML bodies require separate applicability validation."""
 
     id: str = "ahmed"
     title: str = "Ahmed body"
@@ -116,7 +115,8 @@ class AhmedBody:
         """AhmedML's parameters (`body-length`, `body-height`, `body-width`,
         `front-arc-diameter`, `slant-angle-length`, `slant-angle-height`,
         `slant-surface-length`, `slant-angle-degrees`), in millimetres, from the body's
-        own. The front arc follows the reference body's proportion to the height."""
+        own. The reported front arc is a reference proportion, not a radius present in
+        this provider's flat-nose mesh. These aliases do not prove model applicability."""
         v = self.values(params)
         slant_len = v["length"] * (0.222 / 1.044)
         drop = min(slant_len * math.tan(math.radians(v["slant_angle"])), 0.9 * v["height"])

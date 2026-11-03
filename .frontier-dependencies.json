@@ -1,3 +1,8 @@
 {
-  "repositories": []
+  "repositories": [
+    "isal-stream",
+    "arrayroute",
+    "frontier-connectors",
+    "frontier-sdk"
+  ]
 }

@@ -591,7 +591,8 @@ class BoardRun:
         result = work / "result.json"
         commands.append(
             (
-                ["frontier_data.board_run", "recipe", str(path), dataset, str(result)],
+                ["frontier_prep", "recipe", "run", str(path), "--dataset", dataset,
+                 "--result-file", str(result)],
                 {},
             )
         )
@@ -898,11 +899,13 @@ class BoardRun:
     def _calibration(
         self, step: str, checkpoint: Path, dataset: str, predictions: Path, out: Path
     ) -> list[tuple[list[str], dict[str, str]]]:
-        """Uncertainty of predictions: the checkpoint predicts the validation split, which
-        calibrates the intervals."""
+        """Calibrate on reserved cases, not validation cases used for checkpoint selection."""
+        if not _has_split(dataset, "calibration"):
+            say("no uncertainty: the dataset has no reserved calibration split", step)
+            return []
         calibration = self._work(step) / "calibration"
         predict = ["frontier_train", "predict", "--checkpoint", str(checkpoint)]
-        predict += ["--dataset", dataset, "--split", "val", "--out", str(calibration)]
+        predict += ["--dataset", dataset, "--split", "calibration", "--out", str(calibration)]
         uq = ["frontier_eval", "uq", "--predictions", str(predictions), "--dataset", dataset]
         return [(predict, {}), (uq + ["--calibration", str(calibration), "--out", str(out)], {})]
 
@@ -927,9 +930,7 @@ class BoardRun:
             if name.strip():
                 evaluate += ["--benchmark", name.strip()]
         commands: list[tuple[list[str], dict[str, str]]] = [(evaluate, {})]
-        if uq and not _has_split(dataset, "val"):
-            say("no uncertainty: the dataset has no validation split", step)
-        elif uq:
+        if uq:
             commands += self._calibration(step, checkpoint, dataset, out / "predictions", out)
         if self._run_env(run):
             commands.append((["frontier_data.board_run", "upload", str(out)], self._run_env(run)))
@@ -997,11 +998,8 @@ class BoardRun:
         if uq:
             model = (manifest.get("provenance") or {}).get("model") or {}
             checkpoint = Path(str(model.get("path") or manifest.get("checkpoint") or ""))
-            has_val = _has_split(dataset, "val")
             if model.get("kind") == "package" or not checkpoint.is_file():
                 say("no uncertainty: it needs the checkpoint the predictions came from", step)
-            elif not has_val:
-                say("no uncertainty: the dataset has no validation split", step)
             else:
                 commands += self._calibration(step, checkpoint, dataset, predictions, out)
         if self._attach(run_id):
@@ -1480,20 +1478,6 @@ def run_board(doc: dict[str, Any], workers: int = 4) -> bool:
 
 def _helper(argv: list[str]) -> int:
     """Small jobs a step runs as a child, so their output is the step's log."""
-    if argv[:1] == ["recipe"] and len(argv) == 4:
-        # run a recipe and leave its result as JSON for the step to read
-        from frontier_prep.recipes import Recipe, run_recipe
-
-        result = run_recipe(Recipe.load(argv[1]), argv[2])
-        Path(argv[3]).write_text(result.model_dump_json(indent=2), encoding="utf-8")
-        for s in result.steps:
-            say(
-                f"{s.status:8} {s.op}" + (f"  {one_line(s.error)}" if s.error else ""),
-                level="info" if s.status in ("ok", "skipped") else "error",
-                op=s.op,
-                status=s.status,
-            )
-        return 0
     if argv[:1] == ["upload"] and len(argv) == 2:
         done = _upload_results(Path(argv[1]))
         say(
@@ -1501,7 +1485,7 @@ def _helper(argv: list[str]) -> int:
             files=len(done),
         )
         return 0
-    print("usage: python -m frontier_data.board_run recipe <recipe.json> <dataset> <result.json>")
+    print("usage: python -m frontier_data.board_run upload <output-directory>")
     return 2
 
 

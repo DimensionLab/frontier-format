@@ -50,6 +50,8 @@ class SplitResult:
 
 
 def _check_fractions(fractions: tuple[float, float, float]) -> None:
+    if len(fractions) != 3:
+        raise ValueError("fractions must contain train, validation and test fractions")
     if any(f < 0 for f in fractions) or not math.isclose(sum(fractions), 1.0, abs_tol=1e-6):
         raise ValueError(f"fractions must be >= 0 and sum to 1, got {fractions}")
 
@@ -203,20 +205,63 @@ def make_split(
     strategy: str,
     ids: Iterable[str],
     params: Mapping[str, Mapping[str, float]] | None = None,
+    *,
+    calibration_fraction: float = 0.0,
     **kwargs: Any,
 ) -> SplitResult:
+    if not math.isfinite(calibration_fraction) or not 0 <= calibration_fraction < 1:
+        raise ValueError("calibration_fraction must be finite and in [0, 1)")
+    groups = None
     if strategy == "random":
-        return random_split(ids, **kwargs)
-    if strategy == "group":
+        result = random_split(ids, **kwargs)
+    elif strategy == "group":
         groups = kwargs.pop("groups", None)
         if groups is None:
             raise ValueError("group split needs groups={sample id: group}")
-        return group_split(ids, groups, **kwargs)
-    if strategy == "parameter_holdout":
+        result = group_split(ids, groups, **kwargs)
+    elif strategy == "parameter_holdout":
         if params is None:
             raise ValueError("parameter_holdout needs geometry params")
-        return parameter_holdout_split(ids, params, **kwargs)
-    raise ValueError(f"unknown split strategy {strategy!r}")
+        result = parameter_holdout_split(ids, params, **kwargs)
+    else:
+        raise ValueError(f"unknown split strategy {strategy!r}")
+    if calibration_fraction == 0:
+        return result
+    return _reserve_calibration(result, calibration_fraction, kwargs.get("seed", 0), groups)
+
+
+def _reserve_calibration(
+    result: SplitResult, fraction: float, seed: int, groups: Mapping[str, str | None] | None,
+) -> SplitResult:
+    """Reserve a fraction of all samples/groups from train, preserving validation and test."""
+    def unit(sample: str) -> str:
+        if groups is None:
+            return sample
+        group = groups.get(sample)
+        return f"group:{group}" if group is not None else f"sample:{sample}"
+
+    all_units = {unit(sample) for ids in result.splits.values() for sample in ids}
+    train_units = sorted({unit(sample) for sample in result.splits["train"]}, key=_natural)
+    count = max(1, int(round(len(all_units) * fraction)))
+    if count >= len(train_units):
+        raise ValueError("calibration reservation must leave at least one training sample/group")
+    order = np.random.default_rng(seed).permutation(len(train_units))
+    reserved = {train_units[index] for index in order[:count]}
+    splits = dict(result.splits)
+    splits["calibration"] = [sample for sample in splits["train"] if unit(sample) in reserved]
+    splits["train"] = [sample for sample in splits["train"] if unit(sample) not in reserved]
+    strategy = {
+        **result.strategy,
+        "calibration": {
+            "fraction": fraction, "source_split": "train", "seed": seed,
+            "unit": "groups" if groups is not None else "samples", "units_reserved": count,
+        },
+    }
+    if groups is not None:
+        strategy["groups_per_split"] = {
+            name: len({unit(sample) for sample in members}) for name, members in splits.items()
+        }
+    return SplitResult(splits, strategy)
 
 
 def find_leakage(splits: Mapping[str, Iterable[str]]) -> dict[str, list[str]]:

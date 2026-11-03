@@ -113,6 +113,22 @@
           "default": null,
           "title": "Max Rollout Steps"
         },
+        "buffer_bytes": {
+          "default": 134217728,
+          "exclusiveMinimum": 0,
+          "title": "Buffer Bytes",
+          "type": "integer"
+        },
+        "reader_engine": {
+          "default": "zarr-python",
+          "enum": [
+            "zarr-python",
+            "tensorstore",
+            "zarrista"
+          ],
+          "title": "Reader Engine",
+          "type": "string"
+        },
         "horizon_l2_rel": {
           "default": 0.2,
           "title": "Horizon L2 Rel",
