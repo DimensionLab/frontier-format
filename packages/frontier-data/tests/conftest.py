@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
+
+# CLI tests compare plain text. Rich reads these when a Console is created, which happens
+# at import time, so they are set before any test module is imported: a colour-forcing
+# parent (Nx, a terminal) must not make Typer and Rich emit escape codes.
+os.environ.pop("FORCE_COLOR", None)
+os.environ["NO_COLOR"] = "1"
+os.environ["TERM"] = "dumb"
 
 from frontier_data.mesh import SurfaceMesh, make_box_mesh
 

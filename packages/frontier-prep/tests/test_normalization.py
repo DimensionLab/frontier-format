@@ -214,7 +214,9 @@ def test_read_failure_propagates_and_joins_worker():
             ArrayReader(Failing(np.zeros((200000, 3))), buffer_bytes=1 << 20),
             [None], workspace_bytes=32 << 20, stats=ReadStats(),
         )
-    assert len(calls) == 2
+    # Read-ahead keeps up to two blocks pending, so the worker may have started the block
+    # after the failing one before the failure reached the consumer; it never starts more.
+    assert len(calls) in (2, 3)
     assert all(not thread.is_alive() for thread in calls)
 
 
@@ -251,7 +253,9 @@ def test_consumer_failure_joins_inflight_read(monkeypatch):
             release.set()
         with pytest.raises(RuntimeError, match="consumer failed"):
             job.result(timeout=5)
-    assert len(calls) == 2
+    # Read-ahead keeps up to two blocks pending, so the worker may have started the block
+    # after the failing one before the failure reached the consumer; it never starts more.
+    assert len(calls) in (2, 3)
     assert all(not thread.is_alive() for thread in calls)
 
 

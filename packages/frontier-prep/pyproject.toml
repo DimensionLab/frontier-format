@@ -25,7 +25,7 @@ frontier-prep = "frontier_prep.cli:main"
 gpu = ["cupy-cuda12x==14.2.0; sys_platform == 'linux'"]
 
 [project.entry-points."frontier.plugins"]
-prep = "frontier_prep"
+frontier-prep = "frontier_prep"
 
 # First-party operations. Third-party packages add their own ops under the same group:
 # <op id> = "<module>:<Op class or instance>"

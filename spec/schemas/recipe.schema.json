@@ -1124,6 +1124,14 @@
           "title": "Fractions",
           "type": "array"
         },
+        "calibration_fraction": {
+          "default": 0.0,
+          "description": "Fraction of all samples/groups reserved from train for calibration; validation and test stay unchanged. Positive values reserve at least one unit.",
+          "exclusiveMaximum": 1,
+          "minimum": 0,
+          "title": "Calibration Fraction",
+          "type": "number"
+        },
         "seed": {
           "default": 0,
           "title": "Seed",

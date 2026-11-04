@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any
+
 import pytest
 
 from frontier_data.splits import find_leakage, make_split
@@ -10,7 +12,7 @@ def test_calibration_preserves_holdouts_and_complete_membership(strategy):
     ids = [f"case_{i}" for i in range(120)]
     groups = {sid: f"group_{i // 3}" for i, sid in enumerate(ids)}
     params = {sid: {"angle": float(i)} for i, sid in enumerate(ids)}
-    options = {"groups": groups} if strategy == "group" else {}
+    options: dict[str, Any] = {"groups": groups} if strategy == "group" else {}
     if strategy == "parameter_holdout":
         options = {"parameter": "angle"}
     baseline = make_split(strategy, ids, params, seed=3, **options)

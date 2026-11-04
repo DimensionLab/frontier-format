@@ -352,6 +352,32 @@
       "title": "Compute",
       "type": "object"
     },
+    "deployment": {
+      "additionalProperties": false,
+      "description": "How this installation presents itself to its users: name, logo and support link.",
+      "properties": {
+        "logo_url": {
+          "default": "",
+          "description": "Customer logo at an HTTPS URL or an absolute path on the Frontier web origin. Empty uses the bundled Frontier logo.",
+          "title": "Application logo",
+          "type": "string"
+        },
+        "name": {
+          "default": "DimensionLab Frontier",
+          "description": "Customer-facing name for this deployment. Authentication and authorization remain independent of branding.",
+          "title": "Application name",
+          "type": "string"
+        },
+        "support_url": {
+          "default": "",
+          "description": "HTTPS support page for this deployment. Empty hides the link.",
+          "title": "Support link",
+          "type": "string"
+        }
+      },
+      "title": "Deployment",
+      "type": "object"
+    },
     "editor": {
       "additionalProperties": false,
       "description": "How the editor in board nodes and on pages looks and types.",
