@@ -474,6 +474,13 @@ def split_node(ctx: NodeContext, results: list[dict[str, Any]]) -> dict[str, Any
     }
 
 
+def _sample_stats(root: str, sid: str, series_points: int) -> Any:
+    """The per-sample quality pass for one sample, run in a worker process."""
+    from frontier_data.quality import compute_sample_stats
+
+    return compute_sample_stats(Dataset(Path(root)), sid, series_points=series_points)
+
+
 @register(
     "quality_checks",
     "transform",
@@ -482,11 +489,32 @@ def split_node(ctx: NodeContext, results: list[dict[str, Any]]) -> dict[str, Any
     params={"out_dir": "datasets/out", "html": True},
 )
 def quality_node(ctx: NodeContext, results: list[dict[str, Any]]) -> dict[str, Any]:
-    from frontier_data.quality import run_quality
+    from frontier_data.quality import run_quality, series_points_for
 
     ds = Dataset(Path(ctx.param("out_dir", "datasets/out")))
+    workers = int(ctx.param("workers", 1) or 1)
+    precomputed: dict[str, Any] | None = None
+    ids = ds.sample_ids
+    if workers > 1 and len(ids) > 1:
+        # the per-sample pass is independent per sample and dominates the check time; it is
+        # spread over a pool the size of the per-sample stage's. ``run_quality`` merges the
+        # results in sample order, so the report equals that of a serial run.
+        from concurrent.futures import ProcessPoolExecutor
+
+        series_points = series_points_for(ds)
+        with ProcessPoolExecutor(max_workers=min(workers, len(ids))) as pool:
+            futures = {
+                sid: pool.submit(_sample_stats, str(ds.root), sid, series_points) for sid in ids
+            }
+            precomputed = {}
+            for k, sid in enumerate(ids):
+                precomputed[sid] = futures[sid].result()
+                ctx.emit(f"checked {sid}", k + 1, len(ids))
     report = run_quality(
-        ds, write_html=bool(ctx.param("html", True)), progress=lambda msg, d, t: ctx.emit(msg, d, t)
+        ds,
+        write_html=bool(ctx.param("html", True)),
+        precomputed=precomputed,
+        progress=None if precomputed else (lambda msg, d, t: ctx.emit(msg, d, t)),
     )
     return report["summary"]
 

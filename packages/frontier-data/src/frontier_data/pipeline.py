@@ -303,6 +303,9 @@ class PipelineRunner:
         import frontier_data.nodes  # noqa: F401
 
         context = dict(context or {})
+        # dataset-scoped nodes that can spread their own work (the quality checks) size
+        # their pool like the per-sample stage
+        context.setdefault("workers", self.workers)
         pipeline.validate_kinds()
         order = pipeline.topological_order()
         t_start = time.perf_counter()
