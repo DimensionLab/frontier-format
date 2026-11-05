@@ -61,7 +61,7 @@ def _transfer_point_fields(
     w /= w.sum(axis=1, keepdims=True)
     out: dict[str, np.ndarray] = {}
     for name, arr in src.point_fields.items():
-        vals = arr.astype(np.float64)[idx]  # (n_new, k, C)
+        vals = arr[idx].astype(np.float64)  # (n_new, k, C): gather first, the source is large
         out[name] = np.einsum("nk,nkc->nc", w, vals).astype(np.float32)
     return out
 

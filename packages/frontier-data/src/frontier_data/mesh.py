@@ -138,10 +138,13 @@ class SurfaceMesh:
             out += np.bincount(self.faces[:, k], weights=a, minlength=self.n_points)
         return out
 
-    def cell_to_point(self, values: np.ndarray) -> np.ndarray:
-        """Area-weighted average of a cell field onto vertices, (N, C) float32."""
+    def cell_to_point(self, values: np.ndarray, face_areas: np.ndarray | None = None) -> np.ndarray:
+        """Area-weighted average of a cell field onto vertices, (N, C) float32.
+
+        ``face_areas`` lets a caller converting several fields compute the geometric areas once.
+        """
         v = as_field(values).astype(np.float64)
-        a = self.face_areas()
+        a = self.face_areas() if face_areas is None else face_areas
         wsum = np.zeros(self.n_points, dtype=np.float64)
         out = np.zeros((self.n_points, v.shape[1]), dtype=np.float64)
         for k in range(3):
@@ -161,9 +164,11 @@ class SurfaceMesh:
 
     def with_point_fields_from_cells(self, names: list[str] | None = None) -> SurfaceMesh:
         """Add point fields converted from cell fields where no point field exists yet."""
-        for name in names or list(self.cell_fields):
-            if name not in self.point_fields:
-                self.point_fields[name] = self.cell_to_point(self.cell_fields[name])
+        wanted = [n for n in (names or list(self.cell_fields)) if n not in self.point_fields]
+        if wanted:
+            areas = self.face_areas()
+            for name in wanted:
+                self.point_fields[name] = self.cell_to_point(self.cell_fields[name], areas)
         return self
 
     # -- interop ------------------------------------------------------------------------
