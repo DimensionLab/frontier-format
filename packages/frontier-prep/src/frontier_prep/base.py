@@ -39,6 +39,7 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, ConfigDict, Field
 
 from frontier_data.dataset import Dataset, Manifest
+from frontier_data.resources import available_cpus, fit_workers
 from frontier_data.versions import VersionStore
 from frontier_prep import kernels
 from frontier_prep.io import SampleEditor, read_manifest, save_manifest, sync_manifest_fields
@@ -544,12 +545,15 @@ class BaseOp:
                 _progress(c, done, len(sids), sid)
         else:
             params_json = p.model_dump(mode="json")
-            n_workers = min(c.workers, len(sids))
+            # a container's CPU quota, not the machine's processor count, bounds useful workers
+            n_workers, notice = fit_workers(min(c.workers, len(sids)))
+            if notice:
+                log.warning(notice)
             with ProcessPoolExecutor(
                 max_workers=n_workers,
                 mp_context=get_context("spawn"),
                 initializer=_init_worker,
-                initargs=(max(1, (os.cpu_count() or 1) // n_workers),),
+                initargs=(max(1, available_cpus() // n_workers),),
             ) as ex:
                 futs = {
                     ex.submit(_worker, self.id, params_json, str(ref.root), sid, seeds[sid]): sid

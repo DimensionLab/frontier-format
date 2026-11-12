@@ -24,12 +24,15 @@ import time
 import traceback
 from collections.abc import Callable, Iterable
 from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from pydantic import BaseModel, Field
+
+from frontier_data.resources import fit_workers, killed_worker_hint
 
 log = logging.getLogger(__name__)
 
@@ -285,6 +288,11 @@ class PipelineRunner:
     ) -> None:
         self.workers = max(1, workers)
         self.executor = executor
+        if executor == "process":
+            # more worker processes than the CPUs a container grants only add throttling
+            self.workers, notice = fit_workers(self.workers)
+            if notice:
+                log.warning(notice)
         self.on_event = on_event
         self.fail_fast = fail_fast
 
@@ -359,6 +367,9 @@ class PipelineRunner:
                         if fut is not None
                         else _run_sample_chain(pjson, context, item, sample_nodes)
                     )
+                except BrokenProcessPool as exc:
+                    # the pool is gone: every remaining sample would report the same failure
+                    raise RuntimeError(killed_worker_hint(self.workers)) from exc
                 except Exception as exc:  # worker failure for one sample
                     err = {
                         "item_id": iid,
