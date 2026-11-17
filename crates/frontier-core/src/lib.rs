@@ -16,6 +16,7 @@ pub mod joblog;
 pub mod node;
 pub mod notification;
 pub mod plugin;
+pub mod portable_model;
 pub mod prep;
 pub mod project;
 pub mod run;
