@@ -377,8 +377,22 @@ class DeriveParams(Params):
     u_inf: float | None = Field(
         default=None, description="Free-stream speed; default meta.conditions.u_inf."
     )
+    rho_from: str | None = Field(
+        default=None,
+        description="Per-sample parameter that holds the density, when it differs by case.",
+    )
+    u_inf_from: str | None = Field(
+        default=None,
+        description=(
+            "Per-sample parameter that holds the reference speed, for a sweep over operating "
+            "points (an inlet velocity, say): each case is scaled by its own speed."
+        ),
+    )
     reference_area: float | None = Field(
-        default=None, description="A_ref; default meta.conditions.reference_area."
+        default=None,
+        description=(
+            "A_ref; default meta.conditions.reference_area. Only the force coefficients need it."
+        ),
     )
     drag_dir: list[float] = Field(default_factory=lambda: [1.0, 0.0, 0.0])
     lift_dir: list[float] = Field(default_factory=lambda: [0.0, 0.0, 1.0])
@@ -437,7 +451,7 @@ def _drop_stale_point_copy(ed: SampleEditor, name: str) -> list[Change]:
 @register
 class DeriveScalars(BaseOp):
     id = "prep.scalars.derive"
-    version = "1.0.0"
+    version = "1.1.0"
     category = "scalars"
     summary = (
         "Integrate surface pressure and shear into force coefficients (Cd/Cl/Cs), Cp and Cf, with "
@@ -484,13 +498,20 @@ class DeriveScalars(BaseOp):
 
     def _refs(self, ed: SampleEditor, params: DeriveParams) -> tuple[float, float, float]:
         cond = ed.meta.conditions
+        own = ed.meta.parameters or {}
         rho = params.rho if params.rho is not None else cond.get("rho")
         u = params.u_inf if params.u_inf is not None else cond.get("u_inf")
+        if params.rho_from:
+            rho = own.get(params.rho_from)
+        if params.u_inf_from:
+            u = own.get(params.u_inf_from)
         a = (
             params.reference_area
             if params.reference_area is not None
             else cond.get("reference_area")
         )
+        if a is None and not {"cd", "cl", "cs"} & set(params.derive):
+            a = 1.0  # fields and raw forces do not use it
         missing = [k for k, v in (("rho", rho), ("u_inf", u), ("reference_area", a)) if v is None]
         if missing:
             raise ValueError(
@@ -645,13 +666,13 @@ class DeriveScalars(BaseOp):
             )
             changes += _drop_stale_point_copy(ed, "pressure_coefficient")
         if "cf" in params.derive and tau is not None:
-            cf = (np.linalg.norm(tau, axis=1) * scale / q).astype(np.float32)
+            cf = (np.linalg.norm(tau, axis=1) * abs(scale) / q).astype(np.float32)
             ed.write_field(
                 "skin_friction_coefficient",
                 cf[:, None],
                 location="cell",
                 units="-",
-                meta_extra={"derived_from": params.wall_shear_stress, "q": q},
+                meta_extra={"derived_from": params.wall_shear_stress, "q": q / abs(scale)},
             )
             changes.append(
                 Change(

@@ -591,8 +591,16 @@ class BoardRun:
         result = work / "result.json"
         commands.append(
             (
-                ["frontier_prep", "recipe", "run", str(path), "--dataset", dataset,
-                 "--result-file", str(result)],
+                [
+                    "frontier_prep",
+                    "recipe",
+                    "run",
+                    str(path),
+                    "--dataset",
+                    dataset,
+                    "--result-file",
+                    str(result),
+                ],
                 {},
             )
         )
@@ -1342,6 +1350,14 @@ class BoardRun:
             if blocked is not None:
                 self.skipped(entry.id, f"{blocked} did not finish")
                 continue
+            if node["kind"] == "input" and _waits_for_a_case(node["params"]):
+                # nothing to predict yet: the node waits for the case, the run goes on
+                self.skipped(
+                    entry.id,
+                    "No parameters yet. Give the values of the new case on this node, "
+                    "then run from here.",
+                )
+                continue
             self.running(entry.id)
             try:
                 runners[node["kind"]](node)
@@ -1378,6 +1394,15 @@ class BoardRun:
             },
         )
         return ok
+
+
+def _waits_for_a_case(params: dict[str, Any]) -> bool:
+    """An Input node that takes its geometry from a dataset and has no parameters yet."""
+    if str(params.get("geometry_source") or "shape") != "dataset":
+        return False
+    fields = params.get("fields")
+    typed = bool(fields) if isinstance(fields, dict | list) else bool(str(fields or "").strip())
+    return not typed and not str(params.get("table") or "").strip()
 
 
 def _version(out_dir: str) -> dict[str, Any]:

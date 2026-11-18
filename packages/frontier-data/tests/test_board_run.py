@@ -76,16 +76,29 @@ def _doc(out: Path, steps: dict[str, Any] | None = None, **train: Any) -> dict[s
 
 @pytest.mark.parametrize("valid", [True, False])
 def test_recipe_runs_through_preparation_cli_and_retains_result(
-    tmp_path: Path, capfd: Any, valid: bool,
+    tmp_path: Path,
+    capfd: Any,
+    valid: bool,
 ) -> None:
     doc = _doc(tmp_path)
     params = {"map": {"p": "pressure"}} if valid else {"invalid_parameter": 1}
-    doc["nodes"] = doc["nodes"][:3] + [{
-        "id": "prepare", "kind": "recipe", "inputs": ["sink"],
-        "params": {"text": json.dumps({"name": "rename", "steps": [
-            {"op": "prep.fields.rename", "params": params},
-        ]})},
-    }]
+    doc["nodes"] = doc["nodes"][:3] + [
+        {
+            "id": "prepare",
+            "kind": "recipe",
+            "inputs": ["sink"],
+            "params": {
+                "text": json.dumps(
+                    {
+                        "name": "rename",
+                        "steps": [
+                            {"op": "prep.fields.rename", "params": params},
+                        ],
+                    }
+                )
+            },
+        }
+    ]
     assert run_board(doc, workers=1) is valid
     events = _events(capfd.readouterr().out)
     result = json.loads((tmp_path / "work/prepare/result.json").read_text())
@@ -374,6 +387,47 @@ def test_input_adapt_and_optimise_steps_run_the_tools_with_what_the_node_set(
         "optimise/best": 0.27,
         "optimise/evaluations": 9,
     }
+
+
+def test_a_new_case_without_parameters_waits_and_the_run_goes_on(
+    tmp_path: Path, capfd: Any
+) -> None:
+    # the last lane of a board asks for the parameters of a case the data does not hold:
+    # until they are given, its steps are skipped and the run still succeeds
+    train_out = {"port": "model", "kind": "run", "id": "r1", "name": str(tmp_path / "run")}
+    data_out = {"port": "dataset", "kind": "dataset_version", "id": "d1", "name": str(tmp_path)}
+    doc = {
+        "format": "frontier-pipeline",
+        "version": 1,
+        "name": "demo",
+        "nodes": [
+            {"id": "import", "kind": "import", "params": {}, "inputs": []},
+            {"id": "train", "kind": "training_run", "params": {}, "inputs": ["import"]},
+            {
+                "id": "new_case",
+                "kind": "input",
+                "params": {"geometry_source": "dataset", "fields": "", "ids": ""},
+                "inputs": ["import", "train"],
+            },
+            {"id": "new_infer", "kind": "inference", "params": {}, "inputs": ["new_case", "train"]},
+        ],
+        "run": {
+            "id": "prun_t",
+            "board": "Demo",
+            "work_dir": str(tmp_path / "work"),
+            "datasets_dir": str(tmp_path / "ds"),
+            "steps": {
+                "import": {"action": "cached", "outputs": [data_out]},
+                "train": {"action": "cached", "outputs": [train_out]},
+            },
+        },
+    }
+    assert run_board(doc, workers=1)
+    events = _events(capfd.readouterr().out)
+    assert _states(events, "new_case") == ["skipped"]
+    assert _states(events, "new_infer") == ["skipped"]
+    because = next(e for e in events if e.get("step") == "new_case" and e.get("to") == "skipped")
+    assert "parameters" in because["data"]["because"]
 
 
 def test_plain_pipelines_stay_plain_and_error_lines_are_one_line() -> None:

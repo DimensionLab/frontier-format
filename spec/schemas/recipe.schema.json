@@ -2279,6 +2279,32 @@
           "description": "Free-stream speed; default meta.conditions.u_inf.",
           "title": "U Inf"
         },
+        "rho_from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Per-sample parameter that holds the density, when it differs by case.",
+          "title": "Rho From"
+        },
+        "u_inf_from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Per-sample parameter that holds the reference speed, for a sweep over operating points (an inlet velocity, say): each case is scaled by its own speed.",
+          "title": "U Inf From"
+        },
         "reference_area": {
           "anyOf": [
             {
@@ -2289,7 +2315,7 @@
             }
           ],
           "default": null,
-          "description": "A_ref; default meta.conditions.reference_area.",
+          "description": "A_ref; default meta.conditions.reference_area. Only the force coefficients need it.",
           "title": "Reference Area"
         },
         "drag_dir": {
