@@ -115,7 +115,9 @@ def test_client_synchronizes_before_returning_and_cancels_on_signal(tmp_path, mo
     monkeypatch.setattr(remote, "Dedicated", Transport)
     monkeypatch.setenv(
         "FRONTIER_REMOTE_ENVIRONMENTS",
-        json.dumps({"gpu": {"url": "http://127.0.0.1:9999", "token": "test-token"}}),
+        json.dumps(
+            {"gpu": {"url": "http://127.0.0.1:9999", "token": "test-token", "overlay": False}}
+        ),
     )
     monkeypatch.setattr(signal, "signal", lambda sig, fn: handlers.setdefault(sig, fn))
     request = {
@@ -192,3 +194,84 @@ def test_result_restoration_crosses_filesystems_atomically(tmp_path, monkeypatch
     assert destination.read_bytes() == b"verified prediction"
     assert not source.exists()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["destination"]
+
+
+def test_code_overlay_is_content_addressed_and_leaves_caches_out(tmp_path):
+    from frontier_data.remote import code_root, pack_code
+
+    packages = tmp_path / "packages"
+    source = packages / "alpha" / "src" / "alpha"
+    (source / "__pycache__").mkdir(parents=True)
+    (source / "__init__.py").write_text("VALUE = 1\n")
+    (source / "__pycache__" / "x.pyc").write_bytes(b"cache")
+    (packages / "alpha" / "tests").mkdir()
+    (packages / "alpha" / "tests" / "test_x.py").write_text("")
+    first = pack_code(packages, tmp_path / "a.tar")
+    (source / "__init__.py").touch()  # a new time, the same content
+    assert pack_code(packages, tmp_path / "b.tar") == first
+    with tarfile.open(tmp_path / "a.tar") as tar:
+        assert tar.getnames() == ["alpha/src/alpha", "alpha/src/alpha/__init__.py"]
+    (source / "__init__.py").write_text("VALUE = 2\n")
+    assert pack_code(packages, tmp_path / "c.tar") != first
+    # this test runs from a source checkout: the overlay root is its packages folder
+    here = code_root()
+    assert here is not None
+    assert (here / "frontier-data" / "src" / "frontier_data" / "remote.py").is_file()
+
+
+def test_worker_command_puts_the_sent_code_in_front_of_the_image(tmp_path):
+    import subprocess
+    import sys
+
+    from frontier_data.remote import pack_code, worker_command
+
+    payload = {"protocol": 1, "step": "s", "argv": ["python", "-m", "frontier_train"]}
+    plain = worker_command("/data/transfers", payload, None, [])
+    assert plain[:4] == ["python", "-m", "frontier_data.remote", "worker"]
+
+    packages = tmp_path / "packages"
+    module = packages / "alpha" / "src" / "frontier_data"
+    module.mkdir(parents=True)
+    (module / "__init__.py").write_text("")
+    (module / "remote.py").write_text("import sys; print('overlay', sys.argv[1:3])\n")
+    root = tmp_path / "transfers"
+    root.mkdir()
+    digest = pack_code(packages, tmp_path / "code.tar")
+    (tmp_path / "code.tar").rename(root / digest)
+    command = worker_command(str(root), payload, digest, [])
+    assert command[:2] == ["bash", "-c"] and "extras" not in command[2]
+    # run it with this interpreter in place of the image's
+    script = (
+        command[2]
+        .replace("py=/opt/venv/bin/python;", f"py={sys.executable};", 1)
+        .replace('[ -x "$py" ] || py=$(command -v python3 || command -v python)', "true")
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "overlay ['worker', '--root']"
+    assert (root / f"code-{digest}" / "alpha" / "src" / "frontier_data" / "remote.py").is_file()
+    assert (
+        "frontier_data.remote extras"
+        in worker_command(str(root), payload, digest, ["physicsnemo"])[2]
+    )
+
+
+def test_extras_are_named_never_free_text(tmp_path):
+    from frontier_data.remote import EXTRAS, install_extras
+
+    assert "physicsnemo" in EXTRAS
+    with pytest.raises(ValueError, match="Unknown extra"):
+        install_extras(tmp_path / "transfers", ["requests; import os"])
+
+
+def test_hard_links_of_a_versioned_dataset_travel_as_regular_files(tmp_path):
+    import os
+
+    source = tmp_path / "dataset"
+    (source / ".frontier" / "v1").mkdir(parents=True)
+    (source / "manifest.json").write_text('{"name": "d"}')
+    os.link(source / "manifest.json", source / ".frontier" / "v1" / "manifest.json")
+    pack(source, tmp_path / "d.tar")
+    unpack(tmp_path / "d.tar", tmp_path / "restored")
+    assert (
+        tmp_path / "restored" / ".frontier" / "v1" / "manifest.json"
+    ).read_text() == '{"name": "d"}'

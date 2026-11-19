@@ -86,7 +86,9 @@ def unpack(archive: Path, root: Path) -> None:
 
 
 def pack(source: Path, archive: Path) -> str:
-    with tarfile.open(archive, "w") as tar:
+    # dereference: a versioned dataset keeps unchanged files as hard links between versions;
+    # each one travels as a regular file, which is the only kind the other side accepts
+    with tarfile.open(archive, "w", dereference=True) as tar:
         paths = sorted(source.rglob("*")) if source.is_dir() else [source]
         for path in paths:
             if path.name == ".remote-job.json":
@@ -192,6 +194,7 @@ def execute(
                 "frontier_data",
                 "frontier_prep",
                 "frontier_data.board_run",
+                "frontier_train.field_study",
             }
         ):
             raise ValueError("Unsupported remote tool")
@@ -274,6 +277,124 @@ def progress(step: str, message: str, done: int = 0, total: int = 0) -> None:
     emit("step.progress", step, data=data)
 
 
+#: Optional libraries an environment can add to its runtime, by name. The names are fixed
+#: here so that a request cannot make the runtime install an arbitrary package.
+EXTRAS: dict[str, list[str]] = {
+    "physicsnemo": ["nvidia-physicsnemo>=2.2,<3", "torch_geometric>=2.6", "safetensors>=0.4"],
+}
+_CODE_SKIP = {"__pycache__", "tests", ".pytest_cache", ".ruff_cache", "node_modules"}
+
+
+def code_root() -> Path | None:
+    """The `packages/` folder of a source checkout this module runs from, or None when the
+    packages are installed as wheels (then the runtime keeps the code of its image)."""
+    packages = Path(__file__).resolve().parents[3]
+    return packages if (packages / "frontier-data" / "src" / "frontier_data").is_dir() else None
+
+
+def pack_code(packages: Path, archive: Path) -> str:
+    """Archive the `src` tree of every package under `packages` as `<package>/src/...`,
+    without caches and tests, with fixed metadata: the same code gives the same digest."""
+    with tarfile.open(archive, "w", dereference=True) as tar:
+        for source in sorted(packages.glob("*/src")):
+            for path in sorted(source.rglob("*")):
+                relative = path.relative_to(packages)
+                if _CODE_SKIP.intersection(relative.parts) or path.suffix in (
+                    ".pyc",
+                    ".so",
+                    ".dylib",
+                ):
+                    continue
+                if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                    continue
+                info = tar.gettarinfo(str(path), relative.as_posix())
+                info.uid = info.gid = info.mtime = 0
+                info.uname = info.gname = ""
+                info.mode = 0o755 if info.isdir() else 0o644
+                if info.isfile():
+                    with path.open("rb") as stream:
+                        tar.addfile(info, stream)
+                else:
+                    tar.addfile(info)
+    return digest_file(archive)
+
+
+def install_extras(root: Path, names: list[str]) -> Path:
+    """Install the named extras next to the transfer store and return the folder to put on
+    the module path. Only what the runtime's environment lacks is installed, so its own
+    torch stays in use. The folder is on the environment's volume: a later machine with the
+    same image reuses it."""
+    import fcntl
+    import re
+    import subprocess
+
+    unknown = [n for n in names if n not in EXTRAS]
+    if unknown:
+        raise ValueError(f"Unknown extra {unknown[0]!r}; known: {', '.join(sorted(EXTRAS))}")
+    specs = sorted({s for n in names for s in EXTRAS[n]})
+    key = hashlib.sha256(json.dumps([specs, sys.version]).encode()).hexdigest()[:16]
+    target = root.parent / f"extras-{key}"
+    done = target / ".frontier-extras.json"
+    with (root.parent / f"extras-{key}.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if done.is_file():
+            return target
+        uv = shutil.which("uv")
+        if not uv:
+            raise ValueError("Installing extras needs uv on the runtime image")
+        base = [uv, "pip", "install", "--python", sys.executable]
+        plan = subprocess.run([*base, "--dry-run", *specs], capture_output=True, text=True)
+        if plan.returncode != 0:
+            raise ValueError(f"Cannot resolve the extras: {plan.stderr.strip()[-800:]}")
+        pins = re.findall(r"^\s*\+\s+(\S+==\S+)\s*$", plan.stdout + plan.stderr, re.M)
+        shutil.rmtree(target, ignore_errors=True)
+        target.mkdir(parents=True)
+        if pins:
+            installed = subprocess.run(
+                [*base, "--target", str(target), "--no-deps", *pins],
+                capture_output=True,
+                text=True,
+            )
+            if installed.returncode != 0:
+                shutil.rmtree(target, ignore_errors=True)
+                raise ValueError(f"Cannot install the extras: {installed.stderr.strip()[-800:]}")
+        done.write_text(json.dumps({"extras": sorted(names), "installed": pins}, indent=1))
+    return target
+
+
+def worker_command(
+    root: str, payload: dict[str, Any], code: str | None, extras: list[str]
+) -> list[str]:
+    """The command of a remote job. Without an overlay it starts the worker of the image.
+    With one, a shell first unpacks the uploaded code once per digest and puts it in front
+    of the image's own packages, so the worker itself and the tool it starts both run the
+    code of the server that sent the job."""
+    import shlex
+
+    worker = ["-m", "frontier_data.remote", "worker", "--root", root, "--json", json.dumps(payload)]
+    if not code:
+        return ["python", *worker]
+    lines = [
+        "set -e",
+        f"root={shlex.quote(root)}",
+        'py=/opt/venv/bin/python; [ -x "$py" ] || py=$(command -v python3 || command -v python)',
+        f'code="$root/code-{code}"',
+        'if [ ! -d "$code" ]; then rm -rf "$code.$$"; mkdir -p "$code.$$"; '
+        f'tar xf "$root/{code}" -C "$code.$$"; '
+        'mv "$code.$$" "$code" 2>/dev/null || rm -rf "$code.$$"; fi',
+        'for d in "$code"/*/src; do PYTHONPATH="$d${PYTHONPATH:+:$PYTHONPATH}"; done',
+        "export PYTHONPATH",
+    ]
+    if extras:
+        lines += [
+            f'extra=$("$py" -m frontier_data.remote extras --root "$root" '
+            f"--json {shlex.quote(json.dumps(extras))} | tail -n 1)",
+            'export PYTHONPATH="$PYTHONPATH:$extra"',
+        ]
+    lines.append('exec "$py" ' + " ".join(shlex.quote(a) for a in worker))
+    return ["bash", "-c", "\n".join(lines)]
+
+
 class Dedicated:
     def __init__(self, http: Any) -> None:
         self.http = http
@@ -307,16 +428,12 @@ class Dedicated:
             json={
                 "name": f"Remote: {payload['step']}",
                 "backend": "local",
-                "command": [
-                    "python",
-                    "-m",
-                    "frontier_data.remote",
-                    "worker",
-                    "--root",
+                "command": worker_command(
                     root,
-                    "--json",
-                    json.dumps(payload),
-                ],
+                    {k: v for k, v in payload.items() if k not in ("code", "extras")},
+                    payload.get("code"),
+                    payload.get("extras") or [],
+                ),
             },
         )["id"]
 
@@ -333,7 +450,9 @@ class Dedicated:
                 continue
             if isinstance(result, dict) and result.get("protocol") == PROTOCOL:
                 return {"finished": True, "result": result}
-        raise RuntimeError(f"Remote job {job} ended without results: {status['state']}")
+        # the runtime's own words: without them a failure there cannot be understood here
+        tail = "\n".join(response.text.strip().splitlines()[-25:])[-3000:]
+        raise RuntimeError(f"Remote job {job} ended without results: {status['state']}\n{tail}")
 
     def cancel(self, job: str) -> None:
         self.call("POST", f"/jobs/{job}/cancel")
@@ -484,6 +603,17 @@ def client(request: dict[str, Any]) -> int:
                 "argv": request["argv"],
                 "step": request["step"],
             }
+            # The environment runs this server's code, not the code its image was built
+            # with: the package sources travel like any other input, once per content.
+            packages = None if serverless or connection.get("overlay") is False else code_root()
+            if packages is not None:
+                archive = Path(temporary) / "code.tar"
+                payload["code"] = pack_code(packages, archive)
+                if not transport.info(payload["code"])["exists"]:
+                    print("Staging the code of this server", flush=True)
+                    transport.upload(payload["code"], archive)
+                if connection.get("extras"):
+                    payload["extras"] = sorted(connection["extras"])
             record = output / ".remote-job.json"
             fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
             prior = json.loads(record.read_text()) if record.exists() else {}
@@ -572,11 +702,14 @@ def client(request: dict[str, Any]) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("worker", "client"))
+    parser.add_argument("mode", choices=("worker", "client", "extras"))
     parser.add_argument("--root", type=Path)
     parser.add_argument("--json", required=True)
     args = parser.parse_args()
     request = json.loads(args.json)
+    if args.mode == "extras":
+        print(install_extras(args.root, request), flush=True)
+        return
     if args.mode == "worker":
         result = execute(request, args.root)
         print(json.dumps(result), flush=True)
