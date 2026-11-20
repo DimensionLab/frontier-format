@@ -81,9 +81,12 @@ not include source-reader caches, numerical conversion scratch or caller-retaine
 
 Sample fields, signals, times and geometry use ArrayRoute. `read_surface(...)` and
 `Dataset.surface(...)` also accept `session=...`; their allowance applies per array, while
-the returned mesh retains all selected arrays. The default local session uses
-Zarr-Python with a 128 MiB read-buffer allowance. Choose an explicit allowance or optional
-reader engine when needed:
+the returned mesh retains all selected arrays. The default local session uses the engine
+`auto` with a 128 MiB read-buffer allowance: Zarrista when it is installed and can open the
+array, Zarr-Python otherwise. Zarrista is a dependency of this package on Linux (x86_64 and
+aarch64, glibc 2.28 or later and musl 1.2 or later), macOS (arm64 and x86_64) and Windows
+(x86_64); on other platforms it is not installed and `auto` reads with Zarr-Python. Both
+engines return the same values. Choose an explicit allowance or a named engine when needed:
 
 ```python
 from arrayroute.session import LocalReadSession
@@ -111,6 +114,7 @@ Run `python -m frontier_data <command> --help` for the flags.
 | `ingest the-well <name>`       | Download part of a The Well dataset and convert it to transient grids                                             |
 | `ingest meshgraphnets <name>`  | Download part of a MeshGraphNets dataset and convert it to transient meshes                                       |
 | `inspect <dataset>`            | Read catalog metadata and a bounded sample page; storage walks are opt-in                                         |
+| `cases <dataset>`              | List case ids by split and parameter range from the case index                                                    |
 | `validate <dataset>`           | Check a dataset against the format; exits non-zero on errors                                                      |
 | `quality <dataset>`            | Run quality checks and write `quality/report.json` and `report.html`                                              |
 | `synth <out>`                  | Write a small synthetic transient dataset                                                                         |
@@ -280,8 +284,10 @@ NPY retains numerical bytes, dtype and shape; keep the JSON report for physical 
 Exports stream through the chosen buffer budget and publish atomically without replacing
 existing files. `--max-output-mib` limits output size independently (default 1024 MiB).
 Local/mounted filesystems must support hard links. Backend caches, decoder scratch and OS
-file caches are additional memory. `--engine` accepts `zarr-python`, `tensorstore` or `zarrista`;
-install the corresponding optional reader before choosing it.
+file caches are additional memory. `--engine` accepts `auto` (the default), `zarr-python`,
+`tensorstore` or `zarrista`. `auto` reads with `zarrista` when it is installed and can open
+the array, and with `zarr-python` otherwise; the report names the engine that read the field.
+A named engine is used exactly: install the reader before choosing it.
 
 Python users can call `frontier_data.query.FieldReader.describe`, `.plan`, `.read` or `.stream` with
 named dimensions. Every streamed `FieldResult` retains units and association, while its
@@ -455,6 +461,34 @@ This additional catalog format uses ArrayRoute's standard SQLite snapshot. The e
 Frontier v1 dataset remains authoritative; training, native canvas and server listings do
 not automatically switch to indexed access. Distributed catalog publication, remote range
 reads and those integrations require separate work and are not implied by these commands.
+
+### List cases by split and parameter range
+
+A program that wants the cases whose parameter is in a range must parse all of
+`manifest.json` first. For 100,000 cases that takes about 0.2 s in each new process. The case
+index keeps the ids, the split membership and the numeric parameters of the manifest in one
+SQLite file, `<dataset>/.frontier/index/cases.sqlite`:
+
+```sh
+python -m frontier_data cases ./dataset --where speed=0.40:0.45 --split train
+python -m frontier_data cases ./dataset --where angle=3 --where speed=0.5: --limit 20
+```
+
+```python
+from frontier_data.case_index import CaseIndex
+
+with CaseIndex.open("./dataset") as index:
+    ids = index.ids(where={"speed": (0.40, 0.45)}, split="train")
+    entries = index.entries(ids[:10])  # the manifest entries of these cases
+```
+
+`manifest.json` stays the source of truth. The index is a cache: it is built on the first
+use, it records the size, modification time and SHA-256 of the manifest it was built from,
+and it is built again when the manifest has changed. `--verify` compares the SHA-256 on
+every open. You can delete the file at any time. The version store does not track the
+`.frontier` directory, so the index is never part of a dataset version. When the dataset
+directory is read-only, the index is built in memory for the process. A filter accepts the
+numeric values of `parameters` and `geometry_params`; a range is inclusive.
 
 ### Tune a field, save the settings, reuse them
 

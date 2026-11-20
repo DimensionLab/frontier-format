@@ -59,6 +59,7 @@ from frontier_data.dataset import (
     _write_array,
     _write_mesh_group,
     fields_of,
+    parallel_array_writes,
     write_json,
     write_sample,
 )
@@ -413,9 +414,14 @@ def _write_entity_fields(
     if not fields:
         return infos
     group = root[group_name] if group_name in root else root.create_group(group_name)
-    for name, arr in fields.items():
-        a, dims = _entity_field(name, arr, n_time, n_entities, entity)
-        _put(group, name, a, dims, steps_per_chunk)
+    converted = [
+        (name, *_entity_field(name, arr, n_time, n_entities, entity))
+        for name, arr in fields.items()
+    ]
+    with parallel_array_writes():
+        for name, a, dims in converted:
+            _put(group, name, a, dims, steps_per_chunk)
+    for name, a, dims in converted:
         infos.append(
             FieldInfo(
                 name=name,

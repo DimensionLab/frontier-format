@@ -901,7 +901,7 @@ class VersionStore:
         *,
         arrays: bool = True,
         percentile_samples: int = DIFF_PERCENTILE_SAMPLES,
-        read_engine: str = "zarr-python",
+        read_engine: str = "auto",
         read_buffer_bytes: int = 128 << 20,
     ) -> dict[str, Any]:
         """Structural and full-array statistical diff, with bounded numerical reads.

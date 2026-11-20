@@ -14,7 +14,7 @@ from arrayroute import ArrayReader, ReadPlan, ReadStats, Tile
 from arrayroute.concurrency import ConcurrencyPlan, plan_concurrency
 from arrayroute.quality import ErrorAccumulator, ErrorAssessment
 from arrayroute.rows import read_rows
-from arrayroute.session import LocalReadSession
+from arrayroute.session import DEFAULT_ENGINE, LocalReadSession
 
 if TYPE_CHECKING:
     from arrayroute.cache_policy import TraceRecorder
@@ -381,10 +381,15 @@ class FieldReader(ArrayFieldReader):
         lifetime = None
         if adapter is None:
             self.session = session or LocalReadSession(
-                engine or "zarr-python", buffer_bytes=buffer_bytes
+                engine or DEFAULT_ENGINE, buffer_bytes=buffer_bytes
             )
             reader = self.session.open(sample.store_path, array.path)
-            self.engine = self.session.engine
+            # report the engine that reads this array: `auto` selects one per array
+            engine_of = getattr(self.session, "engine_of", None)
+            self.engine = (
+                engine_of(sample.store_path, array.path) if callable(engine_of)
+                else self.session.engine
+            )
         else:
             from frontier_plugins.data_adapters import activate
 

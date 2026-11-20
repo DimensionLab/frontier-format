@@ -6,13 +6,16 @@ readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = "Apache-2.0"
 dependencies = [
-  "arrayroute>=0.1.76,<0.2",
+  "arrayroute>=0.1.87,<0.2",
   "frontier-plugins>=1.4,<2",
   "scipy>=1.13",
   "numpy>=1.26",
   "pydantic>=2.10",
   "pyvista>=0.44",
   "zarr>=3.0",
+  # The default read engine (`auto`) uses Zarrista where a wheel exists and Zarr-Python
+  # elsewhere. Without the marker, pip would build the Rust source on other platforms.
+  "zarrista>=0.1,<0.2; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or sys_platform == 'darwin' or (sys_platform == 'win32' and platform_machine == 'AMD64')",
   "numcodecs>=0.15",
   "huggingface_hub>=0.30",
   "typer>=0.15",

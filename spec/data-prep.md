@@ -81,7 +81,7 @@ truncated, notes[]}` where `FieldDiff` = `{target, n_before, n_after, n_changed,
 max_abs_diff, rel_l2_diff, before{min,max,mean,std,p01,p99,nan_frac}, after{…}, note}` and
 `Render` = `{kind: "svg"|"png", caption, data (SVG text or base64 PNG), target, width, height}`.
 A preview is bounded by `Selection` = `{samples[], max_samples=3, max_steps=8,
-percentile_samples=65536, read_engine="zarr-python", read_buffer_bytes=134217728,
+percentile_samples=65536, read_engine="auto", read_buffer_bytes=134217728,
 time_budget_s=20, renders=true}`. Contract 2.0 replaces `max_points`: change counts and
 extrema scan all selected values; only percentiles are sampled. Diffs retain numerical and
 bitwise counts, source shapes, exact selections, units and the algorithm identifier.

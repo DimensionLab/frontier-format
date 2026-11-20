@@ -222,8 +222,8 @@ def preview_cmd(
     max_steps: Annotated[int, typer.Option(help="Compare at most this many time steps")] = 8,
     percentile_samples: Annotated[int, typer.Option(help="Samples for percentiles only")] = 65_536,
     read_engine: Annotated[
-        str, typer.Option(help="zarr-python, tensorstore or zarrista")
-    ] = "zarr-python",
+        str, typer.Option(help="auto, zarr-python, tensorstore or zarrista")
+    ] = "auto",
     read_buffer_mib: Annotated[
         int, typer.Option(help="Comparison read allowance per array (MiB)")
     ] = 128,

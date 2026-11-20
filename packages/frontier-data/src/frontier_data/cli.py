@@ -166,6 +166,40 @@ def catalog_inspect(
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("cases")
+def cases(
+    dataset: Path,
+    where: Annotated[
+        list[str] | None,
+        typer.Option(help="Parameter filter: name=value or name=low:high; repeat to combine"),
+    ] = None,
+    split: Annotated[str | None, typer.Option(help="Only the cases of this split")] = None,
+    limit: Annotated[int | None, typer.Option(min=1, help="Print at most this many ids")] = None,
+    verify: Annotated[
+        bool, typer.Option(help="Compare the index with the SHA-256 of manifest.json")
+    ] = False,
+) -> None:
+    """List case ids by split and parameter range from the case index of the dataset."""
+    import sqlite3
+
+    from frontier_data.case_index import CaseIndex, parse_where
+
+    try:
+        with CaseIndex.open(dataset, verify=verify) as index:
+            selected = parse_where(where or [])
+            typer.echo(json.dumps({
+                "cases": len(index),
+                "matches": index.count(where=selected, split=split),
+                "ids": index.ids(where=selected, split=split, limit=limit),
+                "parameters": index.parameters,
+                "splits": index.splits,
+                "index": str(index.path) if index.path else None,
+                "index_built": index.built,
+            }))
+    except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("query-field")
 def query_field(
     dataset: Path,
@@ -174,7 +208,7 @@ def query_field(
     select: Annotated[
         list[str] | None, typer.Option(help="Named index/slice, e.g. time=10 x=20:80")
     ] = None,
-    engine: str = "zarr-python",
+    engine: str = "auto",
     adapter: Annotated[
         str | None, typer.Option(help="Installed plugin/adapter; list choices with data-adapters")
     ] = None,
@@ -232,7 +266,7 @@ def query_field(
         if profile is not None:
             from frontier_data.tuning import profiled_field
 
-            if (adapter is not None or engine != 'zarr-python'
+            if (adapter is not None or engine != 'auto'
                     or read_strategy != 'native' or gather_workers != 4
                     or budget_mib != 128 or range_policy is not None or plan_workers is not None
                     or total_read_budget_mib is not None):
@@ -249,7 +283,7 @@ def query_field(
         selected_adapter = None
         if adapter is not None:
             selected_adapter = _adapter_id(adapter)
-            if (engine != "zarr-python" or range_policy is not None
+            if (engine != "auto" or range_policy is not None
                     or read_strategy != "native" or gather_workers != 4):
                 raise ValueError("Use --adapter without built-in engine, range or gather settings")
         policy = None
@@ -372,7 +406,7 @@ def benchmark_field(
     ] = None,
     count: Annotated[int, typer.Option(min=1, max=4096)] = 8,
     workers: Annotated[list[int] | None, typer.Option(min=1, max=256)] = None,
-    engine: str = "zarr-python",
+    engine: str = "auto",
     read_strategy: Annotated[
         str, typer.Option(help="native, dense, parallel or bulk; compare on your selected regions")
     ] = "native",
@@ -582,7 +616,7 @@ def compare_field(
     tolerance: Annotated[float, typer.Option(help="Absolute tolerance in the stored field units")],
     select: Annotated[list[str] | None, typer.Option(help="Named index/slice")] = None,
     candidate_sample: str | None = None,
-    engine: str = "zarr-python",
+    engine: str = "auto",
     budget_mib: Annotated[int, typer.Option(min=1)] = 128,
 ) -> None:
     """Measure error between explicitly paired fields with the same geometry/index space."""
@@ -1034,8 +1068,8 @@ def quality_cmd(
     dataset: Annotated[Path, typer.Argument(help="Dataset directory")],
     html: Annotated[bool, typer.Option(help="Write report.html too")] = True,
     engine: Annotated[
-        str, typer.Option(help="ArrayRoute engine: zarr-python, tensorstore, zarrista")
-    ] = "zarr-python",
+        str, typer.Option(help="ArrayRoute engine: auto, zarr-python, tensorstore, zarrista")
+    ] = "auto",
     read_buffer_mib: Annotated[
         int, typer.Option(min=1, help="Read allowance in MiB; numerical scratch is additional")
     ] = 128,

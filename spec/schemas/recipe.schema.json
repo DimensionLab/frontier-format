@@ -1473,8 +1473,9 @@
           "title": "Max Steps"
         },
         "read_engine": {
-          "default": "zarr-python",
+          "default": "auto",
           "enum": [
+            "auto",
             "zarr-python",
             "tensorstore",
             "zarrista"
@@ -2048,7 +2049,7 @@
       "additionalProperties": false,
       "properties": {
         "engine": {
-          "default": "zarr-python",
+          "default": "auto",
           "title": "Engine",
           "type": "string"
         },

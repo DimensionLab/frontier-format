@@ -21,9 +21,13 @@ live in :mod:`frontier_data.arrays` and are re-exported here.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -220,24 +224,70 @@ def _write_array(
         compressors=_compressors(),
         chunk_key_encoding={"name": "default", "configuration": {"separator": "."}},
     )
-    if data.size:
-        arr[...] = data
-    if dims is not None:
-        arr.attrs["dims"] = list(dims)
+
+    def store() -> None:
+        if data.size:
+            arr[...] = data
+        if dims is not None:
+            arr.attrs["dims"] = list(dims)
+
+    batch: _WriteBatch | None = getattr(_ACTIVE, "batch", None)
+    if batch is None:
+        store()
+    else:
+        batch.submit(store)
     return arr
 
 
+#: Threads that compress and store the arrays of one sample. Compression is most of the
+#: write time and releases the interpreter lock.
+WRITE_THREADS = max(1, min(8, os.cpu_count() or 1))
+_ACTIVE = threading.local()
+
+
+class _WriteBatch:
+    def __init__(self) -> None:
+        self.pool = ThreadPoolExecutor(WRITE_THREADS, thread_name_prefix="frontier-write")
+        self.jobs: list[Future[None]] = []
+
+    def submit(self, job: Callable[[], None]) -> None:
+        self.jobs.append(self.pool.submit(job))
+
+
+@contextmanager
+def parallel_array_writes() -> Iterator[None]:
+    """Store the arrays that ``_write_array`` receives inside the block with a thread pool.
+
+    Every array is complete when the block ends; the first failure is raised there. The
+    stored bytes are the same as for a sequential write. A nested block joins the outer
+    one. Do not read an array back inside the block. The pool belongs to the block, so
+    nothing survives a later process fork.
+    """
+    if WRITE_THREADS < 2 or getattr(_ACTIVE, "batch", None) is not None:
+        yield
+        return
+    batch = _ACTIVE.batch = _WriteBatch()
+    try:
+        yield
+        for job in batch.jobs:
+            job.result()
+    finally:
+        _ACTIVE.batch = None
+        batch.pool.shutdown(wait=True, cancel_futures=True)
+
+
 def _write_mesh_group(group: Any, mesh: SurfaceMesh) -> None:
-    _write_array(group, "points", mesh.points.astype(np.float32))
-    _write_array(group, "faces", mesh.faces.astype(np.int32))
-    _write_array(group, "cell_area", mesh.areas().astype(np.float32))
-    fields = group.create_group("fields")
-    for name, arr in mesh.point_fields.items():
-        _write_array(fields, name, arr.astype(np.float32), dims=["point", "component"])
-    if mesh.cell_fields:
-        cfields = group.create_group("cell_fields")
-        for name, arr in mesh.cell_fields.items():
-            _write_array(cfields, name, arr.astype(np.float32), dims=["cell", "component"])
+    with parallel_array_writes():
+        _write_array(group, "points", mesh.points.astype(np.float32))
+        _write_array(group, "faces", mesh.faces.astype(np.int32))
+        _write_array(group, "cell_area", mesh.areas().astype(np.float32))
+        fields = group.create_group("fields")
+        for name, arr in mesh.point_fields.items():
+            _write_array(fields, name, arr.astype(np.float32), dims=["point", "component"])
+        if mesh.cell_fields:
+            cfields = group.create_group("cell_fields")
+            for name, arr in mesh.cell_fields.items():
+                _write_array(cfields, name, arr.astype(np.float32), dims=["cell", "component"])
     group.attrs.update(
         {
             "n_points": mesh.n_points,
@@ -258,12 +308,13 @@ def write_surface(path: Path, lods: dict[int, SurfaceMesh]) -> None:
     if path.exists():
         shutil.rmtree(path)
     root = zarr.open_group(str(path), mode="w", zarr_format=3)
-    _write_mesh_group(root, lods[0])
-    lod_group = root.create_group("lod")
-    for level in sorted(lods):
-        if level == 0:
-            continue
-        _write_mesh_group(lod_group.create_group(str(level)), lods[level])
+    with parallel_array_writes():
+        _write_mesh_group(root, lods[0])
+        lod_group = root.create_group("lod")
+        for level in sorted(lods):
+            if level == 0:
+                continue
+            _write_mesh_group(lod_group.create_group(str(level)), lods[level])
     root.attrs["lod_levels"] = sorted(lods)
     root.attrs["format"] = f"{FORMAT_NAME}/surface"
     root.attrs["sample_kind"] = "surface"

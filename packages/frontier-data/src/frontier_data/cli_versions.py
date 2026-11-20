@@ -154,8 +154,8 @@ def diff_cmd(
         min=1, max=4_000_000, help="Deterministic sample limit for percentiles only",
     )] = 65536,
     read_engine: Annotated[str, typer.Option(
-        help="zarr-python, tensorstore or zarrista",
-    )] = "zarr-python",
+        help="auto, zarr-python, tensorstore or zarrista",
+    )] = "auto",
     read_buffer_mib: Annotated[int, typer.Option(min=1, help="Read-buffer allowance in MiB")] = 128,
     as_json: JsonOpt = False,
 ) -> None:

@@ -258,8 +258,9 @@
           "type": "boolean"
         },
         "read_engine": {
-          "default": "zarr-python",
+          "default": "auto",
           "enum": [
+            "auto",
             "zarr-python",
             "tensorstore",
             "zarrista"
@@ -1349,8 +1350,9 @@
           "type": "integer"
         },
         "read_engine": {
-          "default": "zarr-python",
+          "default": "auto",
           "enum": [
+            "auto",
             "zarr-python",
             "tensorstore",
             "zarrista"

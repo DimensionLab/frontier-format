@@ -20,10 +20,13 @@ from frontier_data.dataset import Dataset
 from frontier_data.query import FieldReader
 
 MAX_REPORT_BYTES = 16 << 20
+#: A read profile is bound to the array metadata as Zarr-Python reports it.
+REFERENCE_ENGINE = 'zarr-python'
 
 
 def _runtime(settings: ReadSettings) -> dict:
-    engine_package = {'zarr-python': 'zarr'}.get(settings.engine, settings.engine)
+    engine = settings.session(1).resolved_engine  # `auto` names the engine it selects here
+    engine_package = {'zarr-python': 'zarr'}.get(engine, engine)
     packages = ['arrayroute', 'numpy', engine_package]
     return {'system': platform.system(), 'machine': platform.machine(),
             'logical_cpus': os.cpu_count(),
@@ -62,7 +65,7 @@ def tune_field(
         return FieldReader(Sample.open(directory, sample_id=sample), field, location=location,
                            lod=lod, session=configuration.session(budget))
 
-    reference = ReadSettings()
+    reference = ReadSettings(REFERENCE_ENGINE)
     prototype = open_field(reference, total_buffer_bytes)
     if vary not in prototype.dimensions or vary in fixed:
         raise ValueError(f'Choose --vary from {prototype.dimensions}, outside --select')
@@ -136,7 +139,9 @@ def profiled_field(
         if _runtime(chosen) != report.get('runtime'):
             raise ValueError('Reader runtime changed; run tune-field again on this machine')
         source = Dataset(dataset).sample(sample)
-        prototype = FieldReader(source, field, location=location, lod=lod, buffer_bytes=budget)
+        # the binding hashes Zarr-Python metadata, as `tune_field` recorded it
+        prototype = FieldReader(source, field, location=location, lod=lod, buffer_bytes=budget,
+                                engine=REFERENCE_ENGINE)
         if _binding(dataset, sample, field, prototype) != report.get('binding'):
             raise ValueError('Read profile belongs to another field or its metadata changed')
         normalized = prototype.plan(selectors).selection

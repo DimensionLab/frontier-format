@@ -974,7 +974,7 @@ class NormalizeParams(Params):
         strict=True,
         description="Use all training steps, or sample this many evenly spaced steps.",
     )
-    read_engine: Literal["zarr-python", "tensorstore", "zarrista"] = "zarr-python"
+    read_engine: Literal["auto", "zarr-python", "tensorstore", "zarrista"] = "auto"
     read_buffer_mib: int = Field(default=128, ge=1, strict=True)
     statistics_workspace_mib: int = Field(default=32, ge=1, strict=True)
     tensorstore_cache_mib: int = Field(default=0, ge=0, strict=True)

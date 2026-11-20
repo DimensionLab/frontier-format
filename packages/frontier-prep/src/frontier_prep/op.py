@@ -72,7 +72,7 @@ class Selection(BaseModel):
         default=65_536, ge=1, le=1_000_000,
         description="Deterministic percentile sample count; change counts scan all selected values."
     )
-    read_engine: Literal["zarr-python", "tensorstore", "zarrista"] = "zarr-python"
+    read_engine: Literal["auto", "zarr-python", "tensorstore", "zarrista"] = "auto"
     read_buffer_bytes: int = Field(default=128 << 20, ge=1)
     time_budget_s: float = Field(default=20.0, gt=0, description="Soft wall-clock bound.")
     renders: bool = Field(default=True, description="Produce thumbnails (SVG/PNG).")
