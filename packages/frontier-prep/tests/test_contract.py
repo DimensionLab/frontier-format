@@ -17,8 +17,10 @@ from frontier_prep.op import (
     Plan,
     Preview,
     Result,
+    Selection,
     export_tools,
     get_op,
+    op_info,
     tool_name,
     tool_schema,
 )
@@ -117,3 +119,66 @@ def test_vocabulary_mapping() -> None:
     assert map_name("wallShearStressMean", "m^2/s^2").canonical == "kinematic_wall_shear_stress"
     bad = map_name("T", "Pa")
     assert bad.unit_compatible is False and bad.confidence < 0.5
+
+
+def test_params_schema_names_the_order_and_the_factory_defaults() -> None:
+    """A form is built from the schema alone: it needs the declared order of the parameters
+    (JSON objects have none) and the defaults pydantic leaves out (those a factory builds)."""
+    schema = op_info(get_op("prep.scalars.derive")).params_schema
+    props = schema["properties"]
+    assert schema["x-order"][:3] == ["derive", "pressure", "wall_shear_stress"]
+    assert props["derive"]["default"] == ["cd", "cl", "forces"]
+    assert props["drag_dir"]["default"] == [1.0, 0.0, 0.0]
+    assert props["compare_with"]["default"] == {"cd": "cd", "cl": "cl"}
+    assert props["tolerance"]["default"] == 0.02  # a plain default is untouched
+    # a nested model: its default is the dumped model
+    check = op_info(get_op("prep.quality.check")).params_schema
+    assert check["properties"]["reader"]["default"]["tensorstore_threads"] == 8
+    for info in REGISTRY.infos():
+        s = info.params_schema
+        assert sorted(s["x-order"]) == sorted(s.get("properties", {})), info.id
+
+
+def test_preview_carries_the_assertions_of_its_samples(case) -> None:
+    """The closure check of a derived coefficient (derived, reported, relative error) is in
+    the preview, so a person sees it before anything is recorded."""
+    root = case("vertex_vs_cell")
+    before = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+    op = get_op("prep.scalars.derive")
+    pv = op.preview(DatasetRef(root), {})
+    sid = pv.samples[0]
+    # the preview says how many samples a run would take, so a reader knows it is a part
+    assert pv.samples_total == len(op.plan_samples(DatasetRef(root), op.coerce({})))
+    one = op.preview(DatasetRef(root), {}, sample=Selection(max_samples=1, renders=False))
+    assert len(one.samples) == 1 and one.samples_total == pv.samples_total >= 2
+    first = next(a for a in pv.assertions if a.target == f"samples/{sid}/cd")
+    assert first.check == "force_closure" and first.status == "pass"
+    assert first.detail["derived"] == pv.stats[sid]["derived"]["cd"]
+    assert first.detail["reported"]
+    # another reference speed changes the verdict in the preview, and still writes nothing
+    other = op.preview(DatasetRef(root), {"u_inf": 3.0 * first.detail["derived"] + 100.0})
+    assert any(a.status == "fail" for a in other.assertions)
+    after = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+    assert before == after
+    assert Preview.model_validate(json.loads(pv.model_dump_json())).assertions == pv.assertions
+
+
+def test_preview_carries_the_warnings_of_its_samples(case) -> None:
+    from frontier_prep.base import BaseOp, SampleOutcome
+    from frontier_prep.op import OpWarning
+
+    class Skips(BaseOp):
+        id = "test.skips"
+        version = "1.0.0"
+        summary = "Skips every sample with a reason."
+
+        def apply_sample(self, ed, params, *, seed):  # noqa: ANN001, ANN202, ARG002
+            return SampleOutcome(
+                sample_id=ed.id,
+                skipped=True,
+                warnings=[OpWarning(code="missing-reference", message=f"{ed.id}: no density")],
+            )
+
+    pv = Skips().preview(DatasetRef(case("naming")), {})
+    assert [w.message for w in pv.warnings] == ["run_1: no density"]
+    assert pv.assertions == []

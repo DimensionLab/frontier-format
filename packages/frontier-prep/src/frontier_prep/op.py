@@ -199,23 +199,6 @@ class Render(BaseModel):
     height: int = 240
 
 
-class Preview(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    contract: str = CONTRACT_VERSION
-    plan: Plan
-    samples: list[str] = Field(default_factory=list)
-    diffs: list[FieldDiff] = Field(default_factory=list)
-    stats: dict[str, Any] = Field(default_factory=dict)
-    renders: list[Render] = Field(default_factory=list)
-    elapsed_s: float = 0.0
-    truncated: bool = False
-    notes: list[str] = Field(default_factory=list)
-
-
-# -- result ----------------------------------------------------------------------------------
-
-
 class Assertion(BaseModel):
     """A quality statement recorded in provenance (``quality.*`` ops produce them, ``quality.gate``
     reads them)."""
@@ -226,6 +209,30 @@ class Assertion(BaseModel):
     status: Literal["pass", "warn", "fail", "skip"]
     target: str = "dataset"
     detail: dict[str, Any] = Field(default_factory=dict)
+
+
+class Preview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    contract: str = CONTRACT_VERSION
+    plan: Plan
+    samples: list[str] = Field(default_factory=list)
+    #: how many samples the op would take on a run; ``samples`` is a part of them
+    samples_total: int | None = None
+    diffs: list[FieldDiff] = Field(default_factory=list)
+    stats: dict[str, Any] = Field(default_factory=dict)
+    renders: list[Render] = Field(default_factory=list)
+    elapsed_s: float = 0.0
+    truncated: bool = False
+    notes: list[str] = Field(default_factory=list)
+    #: what the op asserted about the previewed samples (a closure check with the derived
+    #: and the reported value); nothing is recorded
+    assertions: list[Assertion] = Field(default_factory=list)
+    #: what the op warned about on the previewed samples (a sample it skipped, and why)
+    warnings: list[OpWarning] = Field(default_factory=list)
+
+
+# -- result ----------------------------------------------------------------------------------
 
 
 class Timing(BaseModel):
@@ -386,6 +393,31 @@ class OpInfo(BaseModel):
     source: str = "builtin"
 
 
+def params_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """The JSON Schema of an op's parameters, with two things a form needs and pydantic
+    leaves out: the declared order of the parameters (``x-order``; the keys of a JSON
+    object have no order) and the default of a parameter whose default a factory builds."""
+    from pydantic_core import to_jsonable_python
+
+    schema = model.model_json_schema()
+    props = schema.get("properties", {})
+    order: list[str] = []
+    for name, field in model.model_fields.items():
+        key = field.alias or name
+        if key not in props:
+            continue
+        order.append(key)
+        if "default" in props[key] or field.default_factory is None:
+            continue
+        try:
+            value = field.default_factory()  # type: ignore[call-arg]
+            props[key]["default"] = to_jsonable_python(value)
+        except Exception:  # noqa: BLE001 - a default the schema cannot show is left out
+            continue
+    schema["x-order"] = order
+    return schema
+
+
 def op_info(op: Any) -> OpInfo:
     return OpInfo(
         id=op.id,
@@ -394,7 +426,7 @@ def op_info(op: Any) -> OpInfo:
         summary=op.summary,
         description=op.description,
         determinism=op.determinism,
-        params_schema=op.Params.model_json_schema(),
+        params_schema=params_schema(op.Params),
         when_to_use=getattr(op, "when_to_use", ""),
         produces_assertions=getattr(op, "produces_assertions", False),
         changes_geometry=getattr(op, "changes_geometry", False),

@@ -303,12 +303,15 @@ class BaseOp:
         return Preview(
             plan=plan,
             samples=sids,
+            samples_total=len(planned) if self.per_sample else None,
             diffs=diffs,
             stats=stats,
             renders=renders,
             elapsed_s=t(),
             truncated=truncated,
             notes=notes,
+            assertions=[a for o in outcomes for a in o.assertions],
+            warnings=[w for o in outcomes for w in o.warnings],
         )
 
     def run(self, dataset: Any, params: Any, *, ctx: Context | None = None) -> Result:

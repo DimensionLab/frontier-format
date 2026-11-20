@@ -107,6 +107,65 @@ def test_recipe_runs_through_preparation_cli_and_retains_result(
     assert _states(events, "prepare") == ["running", "succeeded" if valid else "failed"]
 
 
+def _rename(step: str, inputs: list[str], old: str, new: str) -> dict[str, Any]:
+    recipe = {"name": step, "steps": [{"op": "prep.fields.rename", "params": {"map": {old: new}}}]}
+    return {"id": step, "kind": "recipe", "inputs": inputs, "params": {"text": json.dumps(recipe)}}
+
+
+def _field_names(dataset: Path) -> set[str]:
+    manifest = json.loads((dataset / "manifest.json").read_text())
+    return {f["name"] if isinstance(f, dict) else str(f) for f in manifest["fields"]}
+
+
+def test_preparation_steps_in_series_each_see_what_the_step_before_wrote(
+    tmp_path: Path, capfd: Any
+) -> None:
+    """Two preparation steps wired one after the other (two Recipe or Prep op nodes): the
+    second renames the field the first one made."""
+    doc = _doc(tmp_path)
+    doc["nodes"] = doc["nodes"][:3] + [
+        _rename("second", ["first"], "pressure", "wall_pressure"),
+        _rename("first", ["sink"], "p", "pressure"),
+    ]
+    assert run_board(doc, workers=1)
+    events = _events(capfd.readouterr().out)
+    order = [e["step"] for e in events if e.get("to") == "running" and e["step"] != "sink"]
+    assert order[-2:] == ["first", "second"]
+    done = next(e for e in events if e.get("step") == "second" and e.get("to") == "succeeded")
+    dataset = Path(done["data"]["outputs"][0]["name"])
+    names = _field_names(dataset)
+    assert "wall_pressure" in names and not names & {"p", "pressure"}
+
+
+def test_two_preparation_steps_on_one_dataset_change_the_same_dataset(
+    tmp_path: Path, capfd: Any
+) -> None:
+    """Two preparation steps fed by one dataset are not two branches. A preparation step
+    changes its dataset in place, so the run applies one after the other to the same
+    directory and both steps hand on that one dataset."""
+    doc = _doc(tmp_path)
+    doc["nodes"] = doc["nodes"][:3] + [
+        _rename("left", ["sink"], "p", "pressure"),
+        _rename("right", ["sink"], "p", "wall_pressure"),
+    ]
+    assert run_board(doc, workers=1)
+    events = _events(capfd.readouterr().out)
+    out = {
+        e["step"]: e["data"]["outputs"][0]
+        for e in events
+        if e.get("to") == "succeeded" and e["step"] in ("sink", "left", "right")
+    }
+    # both steps hand on the directory the sink wrote, at the same version
+    assert out["left"]["name"] == out["right"]["name"] == out["sink"]["name"]
+    assert out["left"]["version"] == out["right"]["version"]
+    # the step that ran first renamed the field; the other found no field `p` and did
+    # nothing, so its result is not in the dataset
+    order = [e["step"] for e in events if e.get("to") == "running" and e["step"] != "sink"]
+    assert order[-2:] == ["left", "right"]
+    names = _field_names(Path(out["sink"]["name"]))
+    assert "pressure" in names and not names & {"p", "wall_pressure"}
+
+
 def test_steps_report_running_progress_and_outputs_and_a_failure_skips_what_follows(
     tmp_path: Path, capfd: Any, monkeypatch: Any
 ) -> None:

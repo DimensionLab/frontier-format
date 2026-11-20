@@ -845,7 +845,14 @@
       "required": [
         "parameter"
       ],
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "parameter",
+        "bins",
+        "edges",
+        "split",
+        "method"
+      ]
     },
     "op_prep_dataset_coverage": {
       "title": "prep.dataset.coverage",
@@ -904,7 +911,15 @@
           "title": "Split"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "parameters",
+        "bins",
+        "n_suggest",
+        "n_candidates",
+        "seed",
+        "split"
+      ]
     },
     "op_prep_dataset_dedup": {
       "title": "prep.dataset.dedup",
@@ -961,7 +976,17 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "action",
+        "exact",
+        "near",
+        "invariant_tol",
+        "chamfer_tol",
+        "n_probe",
+        "compare_parameters",
+        "delete_dirs"
+      ]
     },
     "op_prep_dataset_merge": {
       "title": "prep.dataset.merge",
@@ -1010,7 +1035,14 @@
       "required": [
         "source"
       ],
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "source",
+        "prefix",
+        "on_conflict",
+        "require_same_units",
+        "merge_splits"
+      ]
     },
     "Predicate": {
       "additionalProperties": false,
@@ -1072,7 +1104,8 @@
             "$ref": "#/$defs/Predicate"
           },
           "title": "Where",
-          "type": "array"
+          "type": "array",
+          "default": []
         },
         "quality": {
           "default": "any",
@@ -1100,7 +1133,14 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "ids",
+        "where",
+        "quality",
+        "mode",
+        "delete_dirs"
+      ]
     },
     "op_prep_dataset_split": {
       "title": "prep.dataset.split",
@@ -1122,7 +1162,12 @@
             "type": "number"
           },
           "title": "Fractions",
-          "type": "array"
+          "type": "array",
+          "default": [
+            0.8,
+            0.1,
+            0.1
+          ]
         },
         "calibration_fraction": {
           "default": 0.0,
@@ -1193,7 +1238,19 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "strategy",
+        "fractions",
+        "calibration_fraction",
+        "seed",
+        "parameter",
+        "holdout_fraction",
+        "side",
+        "group_key",
+        "family",
+        "activate"
+      ]
     },
     "op_prep_dataset_summarize": {
       "title": "prep.dataset.summarize",
@@ -1207,7 +1264,10 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "write_card"
+      ]
     },
     "op_prep_fields_cast_location": {
       "title": "prep.fields.cast_location",
@@ -1254,7 +1314,13 @@
       "required": [
         "to"
       ],
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "fields",
+        "to",
+        "keep_source",
+        "suffix"
+      ]
     },
     "op_prep_fields_components": {
       "title": "prep.fields.components",
@@ -1329,7 +1395,15 @@
       "required": [
         "field"
       ],
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "field",
+        "reorder",
+        "signs",
+        "split",
+        "merge",
+        "magnitude"
+      ]
     },
     "op_prep_fields_map": {
       "title": "prep.fields.map",
@@ -1342,7 +1416,8 @@
           },
           "description": "source name -> canonical name for ambiguous or low-confidence proposals.",
           "title": "Decisions",
-          "type": "object"
+          "type": "object",
+          "default": {}
         },
         "min_confidence": {
           "default": 0.75,
@@ -1369,7 +1444,14 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "decisions",
+        "min_confidence",
+        "apply",
+        "set_units",
+        "keep_unmapped"
+      ]
     },
     "op_prep_fields_nan_fix": {
       "title": "prep.fields.nan_fix",
@@ -1415,7 +1497,13 @@
           "type": "number"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "fields",
+        "policy",
+        "value",
+        "max_frac"
+      ]
     },
     "op_prep_fields_normalize": {
       "title": "prep.fields.normalize",
@@ -1507,7 +1595,19 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "fields",
+        "split",
+        "method",
+        "write",
+        "max_steps",
+        "read_engine",
+        "read_buffer_mib",
+        "statistics_workspace_mib",
+        "tensorstore_cache_mib",
+        "read_ahead"
+      ]
     },
     "op_prep_fields_outlier_detect": {
       "title": "prep.fields.outlier_detect",
@@ -1570,10 +1670,21 @@
           },
           "description": "field -> expected magnitude (p99) in the recorded unit, e.g. {'stress_vm': 3e8} for steel in Pa; a ratio off by >= 100x raises a unit_plausibility warning with the implied factor (B3: card vs data).",
           "title": "Expected Scale",
-          "type": "object"
+          "type": "object",
+          "default": {}
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "fields",
+        "z",
+        "spatial",
+        "spatial_z",
+        "physics",
+        "write_mask",
+        "max_points",
+        "expected_scale"
+      ]
     },
     "op_prep_fields_rename": {
       "title": "prep.fields.rename",
@@ -1595,7 +1706,8 @@
           },
           "description": "new name -> unit string",
           "title": "Units",
-          "type": "object"
+          "type": "object",
+          "default": {}
         },
         "missing": {
           "default": "skip",
@@ -1611,7 +1723,12 @@
       "required": [
         "map"
       ],
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "map",
+        "units",
+        "missing"
+      ]
     },
     "op_prep_fields_smooth": {
       "title": "prep.fields.smooth",
@@ -1664,7 +1781,14 @@
         "fields",
         "justification"
       ],
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "fields",
+        "iterations",
+        "weight",
+        "only_masked",
+        "justification"
+      ]
     },
     "op_prep_mesh_decimate": {
       "title": "prep.mesh.decimate",
@@ -1677,7 +1801,11 @@
             "type": "integer"
           },
           "title": "Levels",
-          "type": "array"
+          "type": "array",
+          "default": [
+            2,
+            3
+          ]
         },
         "targets": {
           "anyOf": [
@@ -1707,7 +1835,13 @@
           "type": "number"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "levels",
+        "targets",
+        "merge_seams_first",
+        "max_area_change"
+      ]
     },
     "op_prep_mesh_merge_seams": {
       "title": "prep.mesh.merge_seams",
@@ -1728,7 +1862,11 @@
           "type": "number"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "tolerance",
+        "max_area_change"
+      ]
     },
     "op_prep_mesh_orient_outward": {
       "title": "prep.mesh.orient_outward",
@@ -1746,7 +1884,10 @@
           "type": "string"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "method"
+      ]
     },
     "op_prep_mesh_part_ids": {
       "title": "prep.mesh.part_ids",
@@ -1781,7 +1922,14 @@
           "type": "integer"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "name",
+        "overwrite",
+        "split_by_normals",
+        "angle_deg",
+        "min_faces"
+      ]
     },
     "op_prep_mesh_repair": {
       "title": "prep.mesh.repair",
@@ -1817,7 +1965,14 @@
           "type": "number"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "drop_degenerate",
+        "drop_duplicate_faces",
+        "orient",
+        "fill_holes_max_edges",
+        "max_area_change"
+      ]
     },
     "op_prep_mesh_resample": {
       "title": "prep.mesh.resample",
@@ -1850,7 +2005,12 @@
       "required": [
         "n_points"
       ],
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "n_points",
+        "method",
+        "name"
+      ]
     },
     "op_prep_mesh_taubin": {
       "title": "prep.mesh.taubin",
@@ -1903,7 +2063,14 @@
           "title": "Fixed Mask Field"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "backend",
+        "iterations",
+        "lam",
+        "mu",
+        "fixed_mask_field"
+      ]
     },
     "op_prep_mesh_transform": {
       "title": "prep.mesh.transform",
@@ -2003,7 +2170,16 @@
           "title": "Vector Fields"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "scale",
+        "from_unit",
+        "to_unit",
+        "translate",
+        "axes",
+        "allow_reflection",
+        "vector_fields"
+      ]
     },
     "op_prep_mesh_watertight_check": {
       "title": "prep.mesh.watertight_check",
@@ -2023,7 +2199,11 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "lod",
+        "fail_on_open"
+      ]
     },
     "op_prep_params_set": {
       "title": "prep.params.set",
@@ -2043,7 +2223,10 @@
       "required": [
         "values"
       ],
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "values"
+      ]
     },
     "ReadSettings": {
       "additionalProperties": false,
@@ -2096,7 +2279,15 @@
         },
         "reader": {
           "$ref": "#/$defs/ReadSettings",
-          "description": "ArrayRoute engine, native threads, cache and immutable-input assertion."
+          "description": "ArrayRoute engine, native threads, cache and immutable-input assertion.",
+          "default": {
+            "engine": "auto",
+            "read_strategy": "native",
+            "gather_workers": 4,
+            "tensorstore_threads": 8,
+            "tensorstore_cache_bytes": 0,
+            "immutable": false
+          }
         },
         "read_buffer_mib": {
           "default": 128,
@@ -2133,7 +2324,16 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "statistics_workspace_mib",
+        "reader",
+        "read_buffer_mib",
+        "mean_outlier_action",
+        "write_report",
+        "frame_hashes",
+        "html"
+      ]
     },
     "op_prep_quality_gate": {
       "title": "prep.quality.gate",
@@ -2193,7 +2393,15 @@
           "title": "Approver"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "required",
+        "closure_required",
+        "allow_warn",
+        "max_fail_frac",
+        "tag",
+        "approver"
+      ]
     },
     "op_prep_scalars_derive": {
       "title": "prep.scalars.derive",
@@ -2213,7 +2421,12 @@
             "type": "string"
           },
           "title": "Derive",
-          "type": "array"
+          "type": "array",
+          "default": [
+            "cd",
+            "cl",
+            "forces"
+          ]
         },
         "pressure": {
           "default": "pressure",
@@ -2324,21 +2537,36 @@
             "type": "number"
           },
           "title": "Drag Dir",
-          "type": "array"
+          "type": "array",
+          "default": [
+            1.0,
+            0.0,
+            0.0
+          ]
         },
         "lift_dir": {
           "items": {
             "type": "number"
           },
           "title": "Lift Dir",
-          "type": "array"
+          "type": "array",
+          "default": [
+            0.0,
+            0.0,
+            1.0
+          ]
         },
         "side_dir": {
           "items": {
             "type": "number"
           },
           "title": "Side Dir",
-          "type": "array"
+          "type": "array",
+          "default": [
+            0.0,
+            1.0,
+            0.0
+          ]
         },
         "axes": {
           "default": "wind",
@@ -2356,7 +2584,11 @@
           },
           "description": "derived key -> forces.json key to compare against (closure check).",
           "title": "Compare With",
-          "type": "object"
+          "type": "object",
+          "default": {
+            "cd": "cd",
+            "cl": "cl"
+          }
         },
         "tolerance": {
           "default": 0.02,
@@ -2389,7 +2621,28 @@
           "type": "string"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "derive",
+        "pressure",
+        "wall_shear_stress",
+        "pressure_kind",
+        "gauge",
+        "p_inf",
+        "rho",
+        "u_inf",
+        "rho_from",
+        "u_inf_from",
+        "reference_area",
+        "drag_dir",
+        "lift_dir",
+        "side_dir",
+        "axes",
+        "compare_with",
+        "tolerance",
+        "step",
+        "normals"
+      ]
     },
     "op_prep_time_align": {
       "title": "prep.time.align",
@@ -2413,7 +2666,11 @@
           "type": "number"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "mode",
+        "t0"
+      ]
     },
     "op_prep_time_continuity_check": {
       "title": "prep.time.continuity_check",
@@ -2467,7 +2724,15 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "fields",
+        "normalization_workspace_mib",
+        "jump_z",
+        "jump_ratio",
+        "fail_ratio",
+        "write_signal"
+      ]
     },
     "op_prep_time_drop_duplicate_frames": {
       "title": "prep.time.drop_duplicate_frames",
@@ -2505,7 +2770,12 @@
           "type": "string"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "fields",
+        "adjacent_only",
+        "keep"
+      ]
     },
     "op_prep_time_subsample": {
       "title": "prep.time.subsample",
@@ -2575,7 +2845,14 @@
           "title": "End"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "stride",
+        "max_steps",
+        "target_dt",
+        "start",
+        "end"
+      ]
     },
     "op_prep_time_trim": {
       "title": "prep.time.trim",
@@ -2634,7 +2911,15 @@
           "type": "number"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "method",
+        "start",
+        "end",
+        "field",
+        "min_remaining",
+        "max_burn_in_frac"
+      ]
     },
     "op_prep_time_window_average": {
       "title": "prep.time.window_average",
@@ -2686,7 +2971,14 @@
           "type": "boolean"
         }
       },
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "fields",
+        "start",
+        "end",
+        "suffix",
+        "rms"
+      ]
     },
     "op_prep_units_convert": {
       "title": "prep.units.convert",
@@ -2708,7 +3000,8 @@
           },
           "description": "field -> source unit when meta has none or the card is wrong (recorded as `declared`).",
           "title": "From Units",
-          "type": "object"
+          "type": "object",
+          "default": {}
         },
         "multiply_by": {
           "additionalProperties": {
@@ -2719,14 +3012,21 @@
           },
           "description": "field -> {reference: value} factors with units from `reference_units`, e.g. {'pressure': {'rho': 1.225}}.",
           "title": "Multiply By",
-          "type": "object"
+          "type": "object",
+          "default": {}
         },
         "reference_units": {
           "additionalProperties": {
             "type": "string"
           },
           "title": "Reference Units",
-          "type": "object"
+          "type": "object",
+          "default": {
+            "rho": "kg/m**3",
+            "u_inf": "m/s",
+            "length": "m",
+            "area": "m**2"
+          }
         },
         "rename": {
           "additionalProperties": {
@@ -2734,7 +3034,8 @@
           },
           "description": "Rename after converting (e.g. kinematic -> dynamic form).",
           "title": "Rename",
-          "type": "object"
+          "type": "object",
+          "default": {}
         },
         "geometry": {
           "anyOf": [
@@ -2753,7 +3054,15 @@
       "required": [
         "conversions"
       ],
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "conversions",
+        "from_units",
+        "multiply_by",
+        "reference_units",
+        "rename",
+        "geometry"
+      ]
     }
   },
   "additionalProperties": false,
