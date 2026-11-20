@@ -4,7 +4,7 @@ name = "frontier-format-workspace"
 version = "0.0.0"
 description = "uv workspace root of frontier-format"
 requires-python = ">=3.11,<3.14"
-dependencies = ["frontier-data", "frontier-plugins", "frontier-prep"]
+dependencies = ["frontier-data", "frontier-lance", "frontier-plugins", "frontier-prep"]
 
 [dependency-groups]
 dev = ["pytest>=8.3", "pytest-cov>=6.0", "ruff>=0.13", "pyright>=1.1.400"]
@@ -13,10 +13,11 @@ dev = ["pytest>=8.3", "pytest-cov>=6.0", "ruff>=0.13", "pyright>=1.1.400"]
 package = false
 
 [tool.uv.workspace]
-members = ["packages/frontier-data/", "packages/frontier-plugins/", "packages/frontier-prep/"]
+members = ["packages/frontier-data/", "packages/frontier-lance/", "packages/frontier-plugins/", "packages/frontier-prep/"]
 
 [tool.uv.sources]
 frontier-data = { workspace = true }
+frontier-lance = { workspace = true }
 frontier-plugins = { workspace = true }
 frontier-prep = { workspace = true }
 
@@ -29,8 +30,8 @@ src = ["packages/*/src"]
 select = ["E", "F", "I", "B", "UP", "N", "W"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["arrayroute", "arrayroute_native", "deflate_stream_native", "frontier", "frontier_connectors", "frontier_data", "frontier_hub", "frontier_native", "frontier_physicsnemo", "frontier_plugins", "frontier_prep", "isal_stream_native"]
+known-first-party = ["arrayroute", "arrayroute_native", "deflate_stream_native", "frontier", "frontier_connectors", "frontier_data", "frontier_hub", "frontier_lance", "frontier_native", "frontier_physicsnemo", "frontier_plugins", "frontier_prep", "isal_stream_native"]
 
 [tool.pytest.ini_options]
-testpaths = ["packages/frontier-data/", "packages/frontier-plugins/", "packages/frontier-prep/"]
+testpaths = ["packages/frontier-data/", "packages/frontier-lance/", "packages/frontier-plugins/", "packages/frontier-prep/"]
 addopts = "-q --import-mode=importlib"

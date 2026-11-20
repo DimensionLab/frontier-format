@@ -1,0 +1,35 @@
+schema = 1
+id = "frontier-lance"
+kind = "data-adapter"
+name = "Lance storage and case search"
+version = "0.1.0"
+summary = "Lance export of datasets, row-level array reads, case search and result tables"
+licence = "Apache-2.0"
+maturity = "verified-synthetic"
+
+[[optional]]
+package = "pylance"
+module = "lance"
+licence = "Apache-2.0"
+purpose = "Lance export and array reads; install frontier-lance[lance]"
+
+[[optional]]
+package = "lancedb"
+module = "lancedb"
+licence = "Apache-2.0"
+purpose = "Case search and result tables; install frontier-lance[lance]"
+
+[author]
+name = "DimensionLab"
+company = "DimensionLab s.r.o."
+
+[api]
+data_adapters = ">=1,<2"
+
+[data_adapters.lance]
+summary = "Row-level reads of one array of one sample in a Lance export"
+stages = ["read"]
+devices = ["cpu"]
+platforms = ["Linux", "Darwin", "Windows"]
+determinism = "exact"
+requires = ["pylance>=14.0.2,<15"]

@@ -1,0 +1,38 @@
+[project]
+name = "frontier-lance"
+version = "0.1.0"
+description = "DimensionLab Frontier plugin: Lance storage, case search and result tables for Frontier datasets"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = "Apache-2.0"
+dependencies = [
+  "arrayroute>=0.1.76,<0.2",
+  "frontier-plugins>=1.4,<2",
+  "frontier-data>=0.9.25,<0.10",
+  "numpy>=1.26",
+  "zarr>=3.0",
+]
+
+[project.optional-dependencies]
+# Lance and LanceDB are native wheels of 70 to 90 MB each. The package imports without them;
+# every function that needs them names the extra to install.
+lance = ["pylance>=14.0.2,<15", "lancedb>=0.41,<0.42", "pyarrow>=16"]
+torch = ["torch>=2.4"]
+test = ["pytest>=8"]
+
+[project.scripts]
+frontier-lance = "frontier_lance.cli:main"
+
+[project.entry-points."frontier.plugins"]
+frontier-lance = "frontier_lance"
+
+[project.entry-points."frontier.data_adapters"]
+lance = "frontier_lance.adapter:lance"
+
+[build-system]
+requires = ["uv_build>=0.8.9,<0.9.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+frontier-plugins = { workspace = true }
+frontier-data = { workspace = true }
