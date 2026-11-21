@@ -89,6 +89,29 @@
         "k8s"
       ]
     },
-    "compute": {}
+    "compute": {},
+    "model_files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Path of the file on the worker. A relative path is relative to the working directory of the job."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "description": "SHA-256 of the file. When it is present, a file with other content is refused."
+          }
+        }
+      },
+      "description": "Files with the code of a model that the job loads. A worker runs the job only when its operator allowed model files (`--allow-model-files` or the setting `models.allow_model_files`). The worker gives the checked paths to the job in `FRONTIER_MODEL_FILES`."
+    }
   }
 }

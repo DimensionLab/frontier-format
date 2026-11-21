@@ -813,6 +813,35 @@ class BoardRun:
             return True, None
         return True, found
 
+    def _model_files(self, node: dict[str, Any]) -> dict[str, str] | None:
+        """The environment of a training step that names model files (`params.model_file`).
+
+        A model file is code, and a board can come from another person. The step runs only
+        when the operator of this machine allowed model files from documents
+        (`models.allow_model_files`). Returns None when the step must not start."""
+        text = str(node["params"].get("model_file") or "")
+        names = [part.strip() for part in re.split(r"[,\n]+", text) if part.strip()]
+        if not names:
+            return {}
+        from frontier.config import get_config
+
+        if not get_config().bool("models.allow_model_files"):
+            self.failed(
+                node["id"],
+                "This step names a model file, which is code. This machine does not run model "
+                "files that a pipeline names. To allow them, set models.allow_model_files = "
+                "true in the configuration of this machine.",
+            )
+            return None
+        files = [Path(name).expanduser().resolve() for name in names]
+        missing = [str(file) for file in files if not file.is_file()]
+        if missing:
+            self.failed(node["id"], f"The model file {missing[0]} is not on this machine.")
+            return None
+        ambient = os.environ.get("FRONTIER_MODEL_FILES", "")
+        joined = os.pathsep.join([*map(str, files), *filter(None, ambient.split(os.pathsep))])
+        return {**os.environ, "FRONTIER_MODEL_FILES": joined}
+
     def run_training(self, node: dict[str, Any]) -> None:
         step, p = node["id"], node["params"]
         dataset = self._dataset_in(node)
@@ -820,6 +849,9 @@ class BoardRun:
             return
         finetune, base = self._base_in(node)
         if finetune and base is None:
+            return
+        model_files_env = self._model_files(node)
+        if model_files_env is None:
             return
         argv = ["frontier_train", "finetune" if finetune else "train"]
         argv += ["--config", str(p.get("config") or "surface_pointmlp"), "--data", str(dataset)]
@@ -840,7 +872,7 @@ class BoardRun:
             argv += ["--set", f"{key}={json.dumps(value)}"]
         if p.get("allow_ungated"):
             argv.append("--allow-ungated")
-        code, last = self._child(step, [sys.executable, "-m", *argv])
+        code, last = self._child(step, [sys.executable, "-m", *argv], model_files_env or None)
         why = self._reason(step, last)
         if code == 0:
             target = self.info.get("execution_target") or p.get("execution_target")

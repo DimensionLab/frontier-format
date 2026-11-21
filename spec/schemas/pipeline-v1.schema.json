@@ -40,7 +40,13 @@
             "type": "string"
           },
           "params": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "model_file": {
+                "type": "string",
+                "description": "`training_run` steps: the files with the code of a custom model. Several paths are separated by commas or new lines. The files are code: the pipeline runner stops the step unless the setting `models.allow_model_files` is on for the machine that runs it."
+              }
+            }
           },
           "inputs": {
             "type": "array",

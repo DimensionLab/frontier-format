@@ -672,6 +672,9 @@ app's `notifications.*` settings.
     "gpu_memory_gb": 40,
     "exclusive": false
   },
+  "model_files": [
+    { "path": "/models/my_model.py", "sha256": "<64 hex characters>" }
+  ],
   "allocation": null
 }
 ```
@@ -681,6 +684,33 @@ app's `notifications.*` settings.
 `{id, holder, job_id, pool, role, nodes:[{node_id,hostname,node_rank,gpu_uuids,gpu_indices,claimed,cpus}],
 rendezvous:{master_addr,master_port,nnodes,nproc_per_node,world_size,id}, exclusive, created_at, lease_until,
 released_at, released_reason}`.
+
+`model_files` is optional. Each entry names a file with the code of a model that the job
+loads: a Python or Julia file, or an external-trainer description. `path` is a path on the
+worker. A relative path is relative to the working directory of the job. `sha256` is
+optional. The server stores the list and gives it to the worker that claims the job. The
+server does not read the files and does not run them. It refuses an entry with an empty
+`path` or with a `sha256` that is not 64 hexadecimal characters (400).
+
+A model file is code. Thus the worker decides, not the job:
+
+- The worker starts the job only when its operator allowed model files: the option
+  `--allow-model-files` of `frontier-worker`, or the setting `models.allow_model_files` on
+  the worker machine. A project `frontier.toml` and a `.env` file cannot set it. Without
+  this, the job fails before it starts. The error of the job says how to allow it.
+- The variable `FRONTIER_MODEL_FILES` in `env` of the spec is the same request and has the
+  same rule.
+- Each file must be on the worker. When the entry has `sha256`, the file must have that
+  content. If not, the job fails before it starts.
+- The worker then sets `FRONTIER_MODEL_FILES` for the job: the checked paths, joined with
+  the path separator of the operating system. With Docker, each checked file is mounted
+  read-only at the same path in the container.
+
+The rule covers the model-file mechanism only. The `command` of a job is free text, as
+before: a person who may submit jobs chooses what the worker runs.
+
+A job without `model_files` has no such field. Documents and stored jobs from before the
+field are valid, and the data model version did not change.
 
 ## Model registry (contract; server routes not implemented yet)
 

@@ -662,6 +662,20 @@
       "title": "Logging and telemetry",
       "type": "object"
     },
+    "models": {
+      "additionalProperties": false,
+      "description": "Whether this machine runs model files (code) that a document names.",
+      "properties": {
+        "allow_model_files": {
+          "default": false,
+          "description": "Allow a pipeline, a job or a run document to name model files (code) that this machine runs. A model file is Python or Julia code and runs with the rights of the user who runs Frontier. When off, only the `--model-file` option and the `FRONTIER_MODEL_FILES` environment variable can name a model file. A project `frontier.toml` and a `.env` file cannot turn this on.",
+          "title": "Allow model files from documents",
+          "type": "boolean"
+        }
+      },
+      "title": "Models",
+      "type": "object"
+    },
     "network": {
       "additionalProperties": false,
       "description": "Proxy, certificate authority and offline mode for every outbound connection.",

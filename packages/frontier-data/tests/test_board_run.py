@@ -708,3 +708,70 @@ def test_finished_run_sends_undefined_metrics_as_null(tmp_path, monkeypatch):
         "run", {"metric/r2": float("nan"), "metric/mae": 0.1}
     )
     assert updates == [{"state": "finished", "summary": {"metric/r2": None, "metric/mae": 0.1}}]
+
+
+def test_a_training_step_runs_a_model_file_only_when_this_machine_allows_it(
+    tmp_path: Path, monkeypatch: Any, capfd: Any
+) -> None:
+    """A board can come from another person, and a model file is code."""
+    import os
+
+    from frontier import config
+
+    def line() -> str:
+        failed = [e for e in _events(capfd.readouterr().out) if e.get("to") == "failed"]
+        return failed[0]["data"]["error"]["line"]
+
+    environments: list[Any] = []
+    file = tmp_path / "net.py"
+    file.write_text("")
+
+    def remember(self: Any, step: str, argv: list[str], env: Any = None) -> tuple[int, str]:
+        environments.append(env)
+        return 0, ""
+
+    monkeypatch.setenv("FRONTIER_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("FRONTIER_MODEL_FILES", raising=False)
+    monkeypatch.delenv("FRONTIER_MODELS__ALLOW_MODEL_FILES", raising=False)
+    config.reset()
+    # not allowed: the step fails with what to set, and starts nothing
+    started, ok = _trained(tmp_path, monkeypatch, config="c", model_file=str(file))
+    assert not ok and not started
+    assert "names a model file, which is code" in line()
+    # allowed by the operator: the files reach the trainer in its environment
+    monkeypatch.setenv("FRONTIER_MODELS__ALLOW_MODEL_FILES", "true")
+    config.reset()
+    other = tmp_path / "other.jl"
+    other.write_text("")
+    started, _ = _trained(tmp_path, monkeypatch, config="c", model_file=f"{file},\n{other}")
+    assert started[0][:2] == ["frontier_train", "train"] and "--model-file" not in started[0]
+    from frontier_data import board_run
+
+    monkeypatch.setattr(board_run.BoardRun, "_child", remember)
+    plan = {
+        "src": {"action": "cached", "outputs": []},
+        "read": {"action": "cached", "outputs": []},
+        "sink": {
+            "action": "cached",
+            "outputs": [{"port": "dataset", "kind": "dataset_version", "name": "/data"}],
+        },
+        "train": {"action": "run", "outputs": []},
+        "report": {"action": "skip", "outputs": []},
+    }
+    run_board(_doc(tmp_path, plan, config="c", model_file=f"{file},\n{other}"), workers=1)
+    assert environments[0]["FRONTIER_MODEL_FILES"] == os.pathsep.join(
+        [str(file.resolve()), str(other.resolve())]
+    )
+    # a step without a model file keeps the environment of the runner
+    environments.clear()
+    run_board(_doc(tmp_path, plan, config="c"), workers=1)
+    assert environments[0] is None
+    # a file that is not on this machine
+    capfd.readouterr()
+    monkeypatch.undo()
+    monkeypatch.setenv("FRONTIER_MODELS__ALLOW_MODEL_FILES", "true")
+    config.reset()
+    started, ok = _trained(tmp_path, monkeypatch, config="c", model_file=str(tmp_path / "no.py"))
+    assert not ok and not started and "is not on this machine" in line()
+    monkeypatch.undo()
+    config.reset()

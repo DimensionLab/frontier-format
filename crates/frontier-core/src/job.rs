@@ -85,6 +85,42 @@ pub struct Mount {
     pub read_only: bool,
 }
 
+/// Environment variable that carries model files to every Frontier Python entry point:
+/// paths joined with the path separator of the operating system.
+pub const MODEL_FILES_ENV: &str = "FRONTIER_MODEL_FILES";
+
+/// A file with the code of a model (a Python or Julia file, or an external-trainer
+/// description) that a job needs. It is code: a worker runs a job that names one only when
+/// its operator allowed model files (`models.allow_model_files`, `--allow-model-files`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFile {
+    /// Path on the machine that runs the job. A relative path is relative to the working
+    /// directory of the job.
+    pub path: String,
+    /// SHA-256 of the file as lower-case hexadecimal. When present, the worker refuses a
+    /// file with other content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl ModelFile {
+    /// `Err` with the reason when the entry cannot name a file or a SHA-256.
+    pub fn check(&self) -> Result<(), String> {
+        if self.path.trim().is_empty() {
+            return Err("a model file needs a path".into());
+        }
+        if let Some(sum) = &self.sha256
+            && (sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(format!(
+                "model file {}: sha256 must be 64 hexadecimal characters",
+                self.path
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// What to run. Sent by clients to `POST /api/v1/jobs` and handed to workers by
 /// `POST /api/v1/workers/heartbeat`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +156,10 @@ pub struct JobSpec {
     /// Pool, role, GPUs and nodes (docs/spec/api.md, JobSpec); `{}` = automatic.
     #[serde(default, skip_serializing_if = "ComputeRequest::is_auto")]
     pub compute: ComputeRequest,
+    /// Model files (code) the job loads. Absent in documents written before the field
+    /// existed and when the job needs none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_files: Vec<ModelFile>,
     /// Filled in by the control plane when a worker claims the job: the devices it holds and
     /// the rendezvous for multi-node jobs. Never set by clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +185,7 @@ impl JobSpec {
             workdir: None,
             run_id: None,
             compute: ComputeRequest::default(),
+            model_files: Vec::new(),
             allocation: None,
         }
     }
@@ -213,6 +254,37 @@ mod tests {
         assert_eq!(spec.resources.gpus, 1);
         assert_eq!(spec.backend, "runpod");
         assert_eq!(spec.mounts[0].path, "/data");
+    }
+
+    #[test]
+    fn model_files_are_optional_and_checked() {
+        // a document written before the field existed still parses, and writes back the same
+        let old: JobSpec = serde_json::from_str(r#"{"name":"j","command":["true"]}"#).unwrap();
+        assert!(old.model_files.is_empty());
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("model_files")
+                .is_none()
+        );
+        let sum = "a".repeat(64);
+        let new: JobSpec = serde_json::from_str(&format!(
+            r#"{{"name":"j","command":["true"],"model_files":[{{"path":"/m/net.py","sha256":"{sum}"}},{{"path":"net.jl"}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(new.model_files[0].sha256.as_deref(), Some(sum.as_str()));
+        assert_eq!(new.model_files[1].sha256, None);
+        assert!(new.model_files.iter().all(|m| m.check().is_ok()));
+        let back = serde_json::to_value(&new).unwrap();
+        assert_eq!(back["model_files"][0]["path"], "/m/net.py");
+        assert!(back["model_files"][1].get("sha256").is_none());
+        let bad = |path: &str, sha: Option<&str>| ModelFile {
+            path: path.into(),
+            sha256: sha.map(str::to_string),
+        };
+        assert!(bad(" ", None).check().is_err());
+        assert!(bad("a.py", Some("abc")).check().is_err());
+        assert!(bad("a.py", Some(&"z".repeat(64))).check().is_err());
     }
 
     #[test]

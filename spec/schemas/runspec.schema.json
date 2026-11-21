@@ -89,6 +89,13 @@
     "smoke": {
       "type": "boolean",
       "default": false
+    },
+    "model_files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ModelFile"
+      },
+      "description": "Files with the code of a model that the run loads (a Python or Julia file, or an external-trainer description). A model file is code: `frontier run` uses the files of a run document only with `--allow-model-files`, with the same file named by `--model-file`, or when the setting `models.allow_model_files` is on."
     }
   },
   "$defs": {
@@ -102,6 +109,25 @@
         "pipeline",
         "hub-pull"
       ]
+    },
+    "ModelFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path of the file. A relative path is relative to the project directory. A recorded run has the absolute path."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "description": "SHA-256 of the file. When it is present, a file with other content is refused."
+        }
+      }
     },
     "StepSpec": {
       "type": "object",
