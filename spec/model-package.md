@@ -186,7 +186,7 @@ they reject out-of-envelope inputs.
 ```jsonc
 {
   "id": "onnx-fp16", "format": "onnx",       // onnx | torchscript | exported-program | pytorch
-                                             // | tensorrt | coreml | executorch
+                                             // | tensorrt | coreml | executorch | external
   "precision": "fp16",                       // fp32 | tf32 | fp16 | int8-dynamic | int8-static | int8 | fp32-pruned
   "default": false,
   "files": [{"path": "weights/onnx-fp16/model.onnx", "sha256": "...", "bytes": 3773126}],
@@ -212,6 +212,39 @@ case). A variant is stored only when parity passes its precision's tolerance (FP
 judged on `accuracy`, which uses the benchmark's own metrics on a held-out split. The first ONNX
 FP32 variant is the default. `parity/reference.npz` holds two reduced cases
 (`case<i>/in/<input>`, `case<i>/out/<output>`) so a target device can repeat the check.
+
+### The `external` variant
+
+A model that another process computes (a Julia file, or a model server that speaks the
+external trainer contract of Frontier) has the variant `external`. The builder adds it for
+each such model. A reader starts the model server from the package and sends it the
+parameter vector.
+
+```jsonc
+{
+  "id": "external", "format": "external", "precision": "fp32",
+  "files": [{"path": "weights/external/params.bin", ...},      // float32, little-endian
+            {"path": "model-files/model.jl", ...},             // the model file (code)
+            {"path": "model-files/Project.toml", ...},         // its companion files
+            {"path": "runtime/julia/serve.jl", ...}, ...],     // Julia: the Julia side of the contract
+  "external": {
+    "kind": "julia",                         // julia | external (a specification file)
+    "model_file": "model-files/model.jl", "sha256": "...",
+    "weights": "weights/external/params.bin", "n_params": 4370,
+    "sizes": {"cond_dim": 5, "feat_dim": 0}, "params": {"width": 32}, "seed": 0,
+    "device": "auto", "protocol": 2,
+    "entry": "build", "threads": null, "runtime": "runtime/julia/serve.jl"   // julia only
+  },
+  "parity": {...}                            // the process of the package against the checkpoint
+}
+```
+
+The model file is code. A reader must not start the process because the package says so:
+the operator of the machine names the model file (`--model-file`, the variable
+`FRONTIER_MODEL_FILES`, or an entry of the trust store for the file in the package), and
+the reader compares the SHA-256. `provenance.model_file` lists the model file and its
+`companions`. A reader selects the first ONNX variant when the package has one, else the
+`external` variant.
 
 A TensorRT plan is specific to the GPU model and TensorRT version that built it; its variant
 records both.
