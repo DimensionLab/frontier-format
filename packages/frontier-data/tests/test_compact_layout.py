@@ -22,12 +22,16 @@ from arrayroute.session import LocalReadSession
 from frontier_data import Dataset, DatasetWriter, validate_dataset
 from frontier_data.arrays import GridLayoutPolicy
 from frontier_data.layout import (
+    CompactStoreError,
     compact_dataset,
     compact_store,
     dataset_layout,
     expand_dataset,
     expand_store,
+    open_for_write,
+    require_expanded,
     store_layout,
+    writable_store,
 )
 from frontier_data.mesh import make_box_mesh
 from frontier_data.synthetic import write_synthetic_dataset
@@ -423,3 +427,99 @@ def test_a_commit_refuses_a_compact_store_that_lost_an_array(tmp_path):
         {"attributes": {}, "zarr_format": 3, "node_type": "group"}))
     with pytest.raises(StaleStoreLayout, match="its directory is missing"):
         VersionStore(root).commit("a removal the root file does not know")
+
+
+def _files(store: Path) -> dict[str, tuple[int, int]]:
+    return {path.relative_to(store).as_posix(): (path.stat().st_ino, path.stat().st_mtime_ns)
+            for path in sorted(store.rglob("*")) if path.is_file()}
+
+
+@pytest.mark.parametrize("layout", ["expanded", "compact"])
+def test_a_change_in_place_goes_through_one_helper_in_both_layouts(tmp_path, layout):
+    """Replace, add and remove an array of a store: the next reader sees the change, and a
+    commit of a compact dataset leaves a compact store."""
+    root = make(tmp_path / "data", "steady")
+    store = VersionStore(root)
+    store.init()
+    if layout == "compact":
+        compact_dataset(root)
+    surface = root / "samples/box_3/surface.zarr"
+    assert store_layout(surface) == layout
+    before = _files(surface)
+
+    assert writable_store(surface) == surface
+    assert store_layout(surface) == "expanded"
+    if layout == "expanded":
+        assert _files(surface) == before  # nothing is written for an expanded store
+    group = open_for_write(surface)
+    values = np.asarray(group["fields/p"][...]) * 2
+    shutil.rmtree(surface / "fields/p")
+    group["fields"].create_array("p", data=values)
+    group["fields"].create_array("added", data=values + 1)
+    shutil.rmtree(surface / "cell_fields/zero")
+    clear_cache()
+
+    def read() -> dict[str, np.ndarray]:
+        sample = Dataset(root).sample("box_3")
+        assert {"added", "p"} <= set(sample.field_names("point"))
+        assert "zero" not in sample.field_names("cell")
+        return {name: sample.field(name, location="point") for name in ("added", "p")}
+
+    found = read()
+    np.testing.assert_array_equal(found["p"], values)
+    np.testing.assert_array_equal(found["added"], values + 1)
+    assert VersionStore(root).commit("a change in place") is not None
+    clear_cache()
+    assert store_layout(surface) == layout
+    after = read()
+    assert all(np.array_equal(after[name], found[name]) for name in found)
+
+    with pytest.raises(ValueError, match="mode r\\+ or a"):
+        open_for_write(surface, mode="w")
+    # a path that is not a store yet is left alone
+    assert writable_store(tmp_path / "new.zarr") == tmp_path / "new.zarr"
+    assert not (tmp_path / "new.zarr").exists()
+
+
+def test_a_tool_that_needs_the_expanded_layout_says_how_to_get_it(tmp_path):
+    from frontier_data.storage_layout import repack_dataset
+
+    root = make(tmp_path / "data", "grid")
+    store = sorted(root.glob("samples/*/grid.zarr"))[0]
+    require_expanded(store, "a repack of the chunk files")  # an expanded store: no error
+    compact_dataset(root)
+    with pytest.raises(CompactStoreError, match="frontier-data expand DATASET") as refused:
+        require_expanded(store, "a repack of the chunk files")
+    assert "a repack of the chunk files" in str(refused.value)
+    assert "compact layout" in str(refused.value)
+    with pytest.raises(CompactStoreError, match="frontier-data expand"):
+        repack_dataset(root, tmp_path / "repacked")
+    assert not (tmp_path / "repacked").exists()
+    expand_dataset(root)
+    repack_dataset(root, tmp_path / "repacked")
+    assert validate_dataset(tmp_path / "repacked").ok
+
+
+def test_a_sample_store_is_opened_for_a_change_only_through_the_helper():
+    """A new place that opens a store with ``r+`` or ``a`` would write stale metadata into
+    a compact store. The known places open a store that they created a moment before."""
+    import re
+
+    packages = Path(__file__).resolve().parents[2]
+    if not (packages / "frontier-prep" / "src").is_dir():
+        pytest.skip("the other packages are not part of this checkout")
+    in_place = re.compile(
+        r"""zarr\.open(?:_group|_array)?\((?:(?!zarr\.open).){0,200}?mode\s*=\s*["'](?:r\+|a)["']""",
+        re.DOTALL)
+    found = {
+        path.relative_to(packages).as_posix()
+        for path in packages.glob("frontier*/src/**/*.py")
+        if in_place.search(path.read_text(encoding="utf-8"))
+    }
+    assert found == {
+        "frontier-data/src/frontier_data/arrays.py",       # the store of the sample it writes
+        "frontier-data/src/frontier_data/dataset.py",      # the same, after a direct write
+        "frontier-data/src/frontier_data/predictions.py",  # a new prediction store
+    }
+    helper = (packages / "frontier-data/src/frontier_data/layout.py").read_text(encoding="utf-8")
+    assert "zarr.open_group(str(writable_store(store)), mode=mode)" in helper

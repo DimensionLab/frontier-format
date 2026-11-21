@@ -218,7 +218,8 @@ def export_dataset(
                 if key not in ranges:
                     continue
                 store, _, path = key.partition("/")
-                array = zarr.open_array(str(sdir / store), path=path, mode="r")
+                # through the root group: a compact store has no file for the array
+                array: Any = zarr.open_group(str(sdir / store), mode="r")[path]
                 values = np.asarray(array[...]).reshape(-1, *info.tail)
                 for start in range(0, len(values), rows_per_batch):
                     part = values[start:start + rows_per_batch]

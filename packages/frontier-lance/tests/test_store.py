@@ -75,13 +75,14 @@ def test_manifest_splits_and_filter(exported):
 
 
 def test_export_refuses_an_existing_directory_and_mixed_shapes(surface_dataset, tmp_path):
-    import zarr
+    from frontier_data.layout import open_for_write
 
     root, _ = surface_dataset
     (tmp_path / "taken").mkdir()
     with pytest.raises(FileExistsError):
         export_dataset(root, tmp_path / "taken")
-    group = zarr.open_group(str(root / "samples" / "case_01" / "surface.zarr"), mode="a")
+    # a change in place: a store in the compact layout gets its node files back first
+    group = open_for_write(root / "samples" / "case_01" / "surface.zarr")
     del group["points"]
     group.create_array("points", data=np.zeros((5, 2), dtype="float32"))
     with pytest.raises(ValueError, match="one row shape per key"):

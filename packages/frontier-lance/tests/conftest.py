@@ -44,7 +44,15 @@ def write_surface_dataset(root: Path, n_samples: int = 6, seed: int = 0) -> dict
     return truth
 
 
-@pytest.fixture
-def surface_dataset(tmp_path):
+@pytest.fixture(params=["expanded", "compact"])
+def surface_dataset(request, tmp_path):
+    """The dataset in both layouts of the format: one metadata file per array (version 1),
+    and one per sample store (version 2)."""
     root = tmp_path / "dataset"
-    return root, write_surface_dataset(root)
+    truth = write_surface_dataset(root)
+    if request.param == "compact":
+        from frontier_data.layout import compact_dataset, dataset_layout
+
+        compact_dataset(root)
+        assert dataset_layout(root)["layout"] == "compact"
+    return root, truth

@@ -22,6 +22,9 @@ from frontier_prep.io import SampleEditor
 from frontier_prep.op import Context, Selection, get_op
 from frontier_prep.ops.mesh import LOD_TOLERANCE, lod_target, rebuild_lods
 
+#: every test of this module runs on a dataset in each layout of the format
+pytestmark = pytest.mark.usefixtures("dataset_layout")
+
 LODS = {"levels": [1, 2], "targets": {"1": 200, "2": 100}}
 LOD_KEYS = {f"lod_{k}" for k in LOD_TOLERANCE}
 
@@ -122,11 +125,13 @@ def _level0(root: Path) -> dict[str, dict[str, list]]:
 
 def test_rename_is_applied_to_every_level_without_a_rebuild(tmp_path: Path) -> None:
     root = _with_lods(tmp_path / "ds")
-    chunk = root / "samples/run_1/surface.zarr/lod/2/cell_fields/pMean/zarr.json"
+    # a chunk file: it is there in both layouts of the format
+    array = root / "samples/run_1/surface.zarr/lod/2/cell_fields/pMean"
+    chunk = next(p for p in sorted(array.rglob("*")) if p.is_file() and p.name != "zarr.json")
     inode = chunk.stat().st_ino
     r = _run(root, "prep.fields.rename", {"map": {"pMean": "p_kin"}})
     assert not _lod_changes(r) and r.tolerance is None and r.determinism == "bitwise"
-    moved = root / "samples/run_1/surface.zarr/lod/2/cell_fields/p_kin/zarr.json"
+    moved = array.with_name("p_kin") / chunk.relative_to(array)
     assert moved.stat().st_ino == inode and not chunk.exists()
     assert "p_kin" in Dataset(root).sample("run_1").field_names(lod=1)
     _assert_consistent(root, [1, 2])

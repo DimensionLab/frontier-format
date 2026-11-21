@@ -74,7 +74,10 @@ def _sha(path: Path) -> str:
 
 
 def _clone_node(source: Path, target: Path, inventory: list, complete: bool) -> None:
+    from frontier_data.layout import require_expanded
+
     metadata_path = source / "zarr.json"
+    require_expanded(source, "a repack of the chunk files")
     metadata = json.loads(metadata_path.read_text())
     if metadata.get("zarr_format") != 3 or metadata.get("consolidated_metadata"):
         raise ValueError(f"{source}: need unconsolidated Zarr v3 metadata")

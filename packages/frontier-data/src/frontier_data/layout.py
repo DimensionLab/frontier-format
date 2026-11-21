@@ -18,8 +18,11 @@ repository reads both layouts; a store may also be mixed (some node files presen
 file wins over the consolidated entry of the same path.
 
 A program that changes a store in place (adds, renames or removes an array) must work on
-an expanded store: call ``expand_store`` first. ``compact_store`` refuses a store whose
-root file lists an array that is no longer there.
+an expanded store. ``writable_store`` and ``open_for_write`` are the one way to get there:
+they expand the store first. A commit of a version 2 dataset compacts the store again.
+A program that cannot work on a compact store calls ``require_expanded``, which fails
+with one message that names ``frontier-data expand``. ``compact_store`` refuses a store
+whose root file lists an array that is no longer there.
 """
 
 from __future__ import annotations
@@ -229,6 +232,49 @@ def expand_store(store: str | Path) -> dict[str, int]:
     return {"nodes": len(nodes), "written_files": written}
 
 
+def writable_store(store: str | Path) -> Path:
+    """The path of a store that is safe to change in place: a compact store gets its node
+    files back first (``expand_store``), an expanded store and a path without a store are
+    left as they are.
+
+    Every program of this repository that adds, replaces, renames or removes an array of an
+    existing store goes through this function or ``open_for_write``. Zarr-Python answers
+    from the consolidated metadata of a compact store, so a change that does not expand
+    first is not seen by the next reader, and a removed directory makes the store stale.
+    """
+    store = Path(store)
+    if (store / "zarr.json").is_file():
+        expand_store(store)
+    return store
+
+
+def open_for_write(store: str | Path, *, mode: str = "r+") -> Any:
+    """Open the root group of an existing store to change it in place (Zarr-Python,
+    ``r+`` or ``a``), after ``writable_store``."""
+    import zarr
+
+    if mode not in ("r+", "a"):
+        raise ValueError(f"open_for_write changes a store in place: mode r+ or a, got {mode!r}")
+    return zarr.open_group(str(writable_store(store)), mode=mode)  # type: ignore[arg-type]
+
+
+class CompactStoreError(ValueError):
+    """An operation that needs one metadata file per array was given a compact store."""
+
+
+def require_expanded(store: str | Path, operation: str) -> None:
+    """Fail with one clear message when ``operation`` cannot work on a compact store."""
+    store = Path(store)
+    path = store / "zarr.json"
+    if not path.is_file():
+        return
+    if _consolidated(_read(path)):
+        raise CompactStoreError(
+            f"{store}: {operation} needs the expanded layout, and this store is in the "
+            "compact layout (format version 2). Run `frontier-data expand DATASET` first; "
+            "`frontier-data compact DATASET` converts it back afterwards.")
+
+
 def sample_stores(root: str | Path) -> list[Path]:
     """Every Zarr store of the samples of a dataset (``samples/<id>/*.zarr``), sorted."""
     root = Path(root)
@@ -379,6 +425,7 @@ def expand_dataset(
 
 __all__ = [
     "COMPACT_VERSION", "DEFAULT_LAYOUT", "EXPANDED_VERSION", "LAYOUTS", "LAYOUT_ENV",
-    "compact_dataset", "compact_store", "dataset_layout", "default_layout",
-    "expand_dataset", "expand_store", "sample_stores", "store_layout",
+    "CompactStoreError", "compact_dataset", "compact_store", "dataset_layout",
+    "default_layout", "expand_dataset", "expand_store", "open_for_write",
+    "require_expanded", "sample_stores", "store_layout", "writable_store",
 ]

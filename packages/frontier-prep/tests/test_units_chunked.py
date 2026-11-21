@@ -19,6 +19,9 @@ from frontier_data.mesh import SurfaceMesh
 from frontier_prep.io import SampleEditor
 from frontier_prep.ops.units import convert_field_chunked, scale_block
 
+#: every test of this module runs on a dataset in each layout of the format
+pytestmark = pytest.mark.usefixtures("dataset_layout")
+
 
 def _reference_convert(ed: SampleEditor, name: str, loc: str, factor: float) -> None:
     """The pre-optimisation path: read everything, scale, write wholesale."""

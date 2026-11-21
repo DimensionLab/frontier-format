@@ -105,6 +105,7 @@ def convert_field_chunked(
             n_read += x.nbytes
             n_written += y.nbytes
     dst.attrs["dims"] = dims
+    ed.writable_store()  # the array directory is replaced in place
     target = ed.array_path(name, location)
     if target.exists():
         shutil.rmtree(target)
@@ -436,6 +437,7 @@ def _drop_stale_point_copy(ed: SampleEditor, name: str) -> list[Change]:
     path = ed.array_path(name, "point")
     if not path.exists():
         return []
+    ed.writable_store()
     shutil.rmtree(path)
     ed.mark_lods_stale()
     ed.reopen()

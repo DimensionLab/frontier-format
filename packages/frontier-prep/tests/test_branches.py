@@ -16,6 +16,9 @@ from frontier_prep.base import DatasetRef
 from frontier_prep.branches import branch, branch_info
 from frontier_prep.op import get_op
 
+#: every test of this module runs on a dataset in each layout of the format
+pytestmark = pytest.mark.usefixtures("dataset_layout")
+
 
 def _run(root: Path, op: str, params: dict) -> object:
     return get_op(op).run(DatasetRef(root), params)

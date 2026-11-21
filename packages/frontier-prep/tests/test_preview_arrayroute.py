@@ -12,6 +12,9 @@ from frontier_prep.io import SampleEditor
 from frontier_prep.op import Change, Selection, get_op
 from frontier_prep.preview import compare_changes
 
+#: every test of this module runs on a dataset in each layout of the format
+pytestmark = pytest.mark.usefixtures("dataset_layout")
+
 
 def pair(tmp_path: Path, *, transient: bool = True):
     root = tmp_path / "before"

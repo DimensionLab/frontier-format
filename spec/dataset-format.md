@@ -160,8 +160,20 @@ Rules for a reader:
 
 Rules for a writer:
 
-- A program that adds, renames or removes arrays in place needs an expanded store. It calls
-  `frontier_data.layout.expand_store` first, or works on a dataset of version 1.
+- A program that adds, renames or removes arrays in place needs an expanded store. It gets
+  one from `frontier_data.layout.writable_store(store)`, or opens the store with
+  `frontier_data.layout.open_for_write(store)`: both write the node files of a compact store
+  first and leave an expanded store as it is. Every writer of this repository does this
+  (data preparation, LOD levels, evaluation). A change that goes around these functions is
+  not seen by a reader, and a removed array makes the store stale.
+- A commit of a dataset of version 2 moves the node files that a writer left back into the
+  root files. A dataset of version 2 may hold expanded stores between a write and its commit.
+- A dataset of version 1 holds expanded stores only. `prep.dataset.merge` expands the
+  samples that it takes from a compact dataset into a dataset of version 1. The validator
+  reports a compact store in a dataset of version 1 as an error.
+- A program that cannot work on a compact store calls
+  `frontier_data.layout.require_expanded(store, operation)`. It fails with one message that
+  names `frontier-data expand`.
 - `frontier-data compact DATASET` and `frontier-data expand DATASET` convert a dataset in
   place, in both directions. Expanding gives back the files of version 1 byte for byte.
   `frontier-data layout DATASET` reports the layout. `DatasetWriter(layout="compact")`,

@@ -9,12 +9,16 @@ import shutil
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from frontier_data import DatasetWriter
 from frontier_data.versions import VersionStore
 from frontier_prep.base import DatasetRef
 from frontier_prep.op import Context
 from frontier_prep.recipes import Recipe, Step, run_recipe
+
+#: every test of this module runs on a dataset in each layout of the format
+pytestmark = pytest.mark.usefixtures("dataset_layout")
 
 
 def _dataset(root: Path) -> None:

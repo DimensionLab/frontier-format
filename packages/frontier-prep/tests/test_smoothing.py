@@ -159,6 +159,7 @@ def test_real_cuda_parity(triangle):
     assert metadata["backend"] == "cuda" and metadata["versions"]["cupy"]
 
 
+@pytest.mark.usefixtures("dataset_layout")
 def test_pipeline_plan_run_and_provenance(case):
     root = case("naming")
     ref = DatasetRef(root)

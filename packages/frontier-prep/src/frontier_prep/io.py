@@ -35,6 +35,7 @@ from frontier_data.dataset import (
     write_json,
 )
 from frontier_data.fsutil import remove_tree, replace_file
+from frontier_data.layout import open_for_write, writable_store
 
 LOCATION_GROUP = {"point": "fields", "grid": "fields", "cell": "cell_fields", "static": "static"}
 GROUP_LOCATION = {"fields": "point", "cell_fields": "cell", "static": "static"}
@@ -74,6 +75,7 @@ class SampleEditor:
         #: the stale part includes the geometry (``points``, ``faces``, ``cells``, ...); a
         #: ``mesh.zarr`` level is a vertex map, so only this invalidates it
         self.geometry_stale = False
+        self._writable = False
 
     # -- reading -----------------------------------------------------------------------------
 
@@ -152,6 +154,19 @@ class SampleEditor:
 
     # -- writing -----------------------------------------------------------------------------
 
+    def writable_store(self) -> Path:
+        """The path of the store, safe to change in place. Every method of this class that
+        adds, replaces, renames or removes an array calls it first, and so does an op that
+        writes into the store without these methods. A store in the compact layout gets its
+        node files back (``frontier_data.layout.writable_store``); the commit of the op
+        compacts it again."""
+        path = self.store_path
+        if not self._writable:
+            writable_store(path)
+            self._writable = True
+            self._sample = None  # the open sample holds the metadata of the root file
+        return path
+
     def mark_lods_stale(self, *, geometry: bool = False) -> None:
         """Tell the engine that level 0 changed (helpers that write arrays without going
         through ``write_field`` / ``write_root_array`` call this)."""
@@ -169,9 +184,7 @@ class SampleEditor:
         )
 
     def _group(self, location: str) -> Any:
-        import zarr
-
-        root: Any = zarr.open_group(str(self.store_path), mode="r+")
+        root: Any = open_for_write(self.writable_store())
         gname = LOCATION_GROUP[location]
         return root[gname] if gname in root else root.create_group(gname)
 
@@ -360,6 +373,7 @@ class SampleEditor:
         )
         if not locs:
             raise KeyError(f"{self.id}: no field {old!r}")
+        self.writable_store()
         for loc in locs:
             src, dst = self.array_path(old, loc), self.array_path(new, loc)
             if dst.exists():
@@ -399,6 +413,7 @@ class SampleEditor:
         loc = location or self.location_of(name)
         p = self.array_path(name, loc)
         if p.exists():
+            self.writable_store()
             remove_tree(p)
             if loc != "static":
                 self.mark_lods_stale()
@@ -421,9 +436,7 @@ class SampleEditor:
 
     def write_root_array(self, name: str, data: np.ndarray, dims: Sequence[str]) -> None:
         """Replace a root array such as ``points``, ``faces``, ``cells``, ``times``."""
-        import zarr
-
-        root: Any = zarr.open_group(str(self.store_path), mode="r+")
+        root: Any = open_for_write(self.writable_store())
         a = np.ascontiguousarray(np.asarray(data))
         p = self.store_path / name
         if p.exists():
@@ -445,9 +458,7 @@ class SampleEditor:
         self.reopen()
 
     def set_attrs(self, **attrs: Any) -> None:
-        import zarr
-
-        root: Any = zarr.open_group(str(self.store_path), mode="r+")
+        root: Any = open_for_write(self.writable_store())
         root.attrs.update(attrs)
         self.reopen()
 

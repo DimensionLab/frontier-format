@@ -15,6 +15,7 @@ import numpy as np
 from pydantic import Field
 
 from frontier_data.dataset import Manifest, SampleEntry, write_json
+from frontier_data.layout import COMPACT_VERSION, writable_store
 from frontier_data.splits import find_leakage, make_split
 from frontier_prep.base import BaseOp, DatasetRef, SampleOutcome
 from frontier_prep.io import SampleEditor, read_manifest, write_text_atomic
@@ -936,6 +937,12 @@ class Merge(BaseOp):
                     sid = f"{sid}~{src.name}"
             dst = ref.root / "samples" / sid
             _link_tree(src_root / e.path, dst)
+            if manifest.version < COMPACT_VERSION:
+                # A dataset of version 1 holds expanded stores only: a sample of a compact
+                # source gets its node files back. A version 2 dataset takes both, and
+                # its commit compacts the stores of an expanded source.
+                for store in sorted(dst.glob("*.zarr")):
+                    writable_store(store)
             meta = json.loads((dst / "meta.json").read_text())
             meta["id"] = sid
             meta.setdefault("extra", {})["merged_from"] = {

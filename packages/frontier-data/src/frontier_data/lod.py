@@ -401,16 +401,15 @@ def add_mesh_lods(
         store_path = root / entry["path"] / "mesh.zarr"
         if not store_path.is_dir():
             continue
-        g: Any = zarr.open_group(str(store_path), mode="r+")
+        g: Any = zarr.open_group(str(store_path), mode="r")
         existing = list(g.attrs.get("lod_levels", [0]))
         if len(existing) > 1 and not force:
             out[sid] = existing
             continue
-        from frontier_data.layout import expand_store
+        from frontier_data.layout import open_for_write
 
-        if expand_store(store_path)["nodes"]:
-            # arrays are added in place: a compact store gets its node files back first
-            g = zarr.open_group(str(store_path), mode="r+")
+        # arrays are added in place: a compact store gets its node files back first
+        g = open_for_write(store_path)
         points = np.asarray(g["points"][...], dtype=np.float32)
         cells = np.asarray(g["cells"][...])
         ctypes = np.asarray(g["cell_types"][...]) if "cell_types" in g else None

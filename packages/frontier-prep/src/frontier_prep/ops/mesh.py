@@ -12,6 +12,7 @@ from typing import Any, ClassVar, Literal
 import numpy as np
 from pydantic import Field
 
+from frontier_data.layout import open_for_write
 from frontier_data.lod import LOD_TARGET_FACES, build_lods
 from frontier_data.mesh import SurfaceMesh
 from frontier_prep import kernels
@@ -699,7 +700,6 @@ def _rebuild_surface_lods(
     import shutil
     import time
 
-    import zarr
     from scipy.spatial import KDTree
 
     from frontier_data.dataset import _write_mesh_group
@@ -757,7 +757,7 @@ def _rebuild_surface_lods(
     extra_point = [n for n in point_names if n not in cascade_pf]
     extra_cell = [n for n in cell_names if n not in cascade_cf]
     centroids0 = points[faces].astype(np.float64).mean(axis=1) if extra_cell else None
-    root: Any = zarr.open_group(str(s.store_path), mode="r+")
+    root: Any = open_for_write(ed.writable_store())
     lod_group = root["lod"] if "lod" in root else root.create_group("lod")
     built: dict[int, dict[str, Any]] = {}
     for lvl in wanted:
@@ -826,8 +826,6 @@ def _rebuild_mesh_lods(
 ) -> dict[int, dict[str, Any]]:
     import time
 
-    import zarr
-
     from frontier_data.arrays import default_cell_types
     from frontier_data.lod import (
         MESH_LOD_TARGETS,
@@ -837,7 +835,7 @@ def _rebuild_mesh_lods(
     )
 
     t0 = time.perf_counter()
-    g: Any = zarr.open_group(str(ed.store_path), mode="r+")
+    g: Any = open_for_write(ed.writable_store())
     points = np.asarray(g["points"][...], dtype=np.float32)
     cells = np.asarray(g["cells"][...])
     ctypes = (
