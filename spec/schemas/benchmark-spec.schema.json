@@ -192,6 +192,7 @@
       "type": "object"
     },
     "Threshold": {
+      "additionalProperties": false,
       "properties": {
         "min": {
           "anyOf": [
