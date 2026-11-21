@@ -28,6 +28,16 @@ def _drop_command_log_handlers():
         root.removeHandler(handler)
 
 
+@pytest.fixture(autouse=True)
+def _cache_directory(tmp_path_factory, monkeypatch):
+    """An index of a dataset that cannot be written goes to the cache directory of the user.
+    Tests get a directory of their own."""
+    monkeypatch.setenv("FRONTIER_CACHE_DIR", str(tmp_path_factory.mktemp("frontier-cache")))
+    monkeypatch.delenv("FRONTIER_CASE_INDEX_MIN_BYTES", raising=False)
+    monkeypatch.delenv("FRONTIER_DATASET_LAYOUT", raising=False)
+    monkeypatch.delenv("FRONTIER_COMPRESSION_LEVEL", raising=False)
+
+
 @pytest.fixture
 def box() -> SurfaceMesh:
     return make_box_mesh(subdivisions=8)

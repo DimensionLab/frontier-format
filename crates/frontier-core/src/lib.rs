@@ -41,6 +41,13 @@ pub use prep::{
 pub use project::Project;
 pub use run::{Metric, MetricRecord, MetricValue, Run, RunState, Step};
 
-/// Semantic version of the core data model. Bump on any breaking change to the
-/// wire format produced by `frontier-data` or consumed by the Python SDK.
-pub const DATA_MODEL_VERSION: u32 = 1;
+/// Version of the core data model. Bump on any breaking change to the wire format
+/// produced by `frontier-data` or consumed by the Python SDK.
+///
+/// - 1: the dataset format with one `zarr.json` per array and group.
+/// - 2: adds the compact layout (manifest `version` 2: one `zarr.json` per sample store,
+///   one file for the sample trees of the version store). Version 1 data is read as it
+///   is and is still what the writers emit by default; see `dataset::DATASET_FORMAT_VERSIONS`.
+pub const DATA_MODEL_VERSION: u32 = 2;
+/// The oldest data model whose data and plugins this version works with.
+pub const MIN_DATA_MODEL_VERSION: u32 = 1;

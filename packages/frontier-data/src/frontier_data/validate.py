@@ -13,9 +13,10 @@ import numpy as np
 
 from frontier_data.arrays import array_names
 from frontier_data.dataset import (
+    COMPACT_FORMAT_VERSION,
     DOMAINS,
     FORMAT_NAME,
-    FORMAT_VERSION,
+    FORMAT_VERSIONS,
     SAMPLE_KINDS,
     STORE_NAMES,
     TEMPORAL_KINDS,
@@ -137,8 +138,30 @@ def _check_field(
         rep.warn(where, f"dtype {arr.dtype}; the reference writers store float32")
 
 
+def _check_layout(rep: ValidationReport, where: str, path: Path, version: int) -> None:
+    """A compact store belongs to a version 2 dataset, and its root file must describe
+    the arrays that are on disk."""
+    from frontier_data import layout
+
+    try:
+        found = layout.store_layout(path)
+        if found != "expanded":
+            layout._nodes(path, layout._root(path))  # noqa: SLF001 - the stale-entry check
+    except (OSError, ValueError) as e:
+        rep.err(where, f"storage layout: {e}")
+        return
+    if found != "expanded" and version < COMPACT_FORMAT_VERSION:
+        rep.err(
+            where,
+            "the store keeps its array metadata in the root zarr.json (compact layout), "
+            f"which needs manifest version {COMPACT_FORMAT_VERSION}; this manifest says "
+            f"{version}. Run `frontier-data compact` or `frontier-data expand` on the dataset",
+        )
+
+
 def _validate_store(
-    rep: ValidationReport, sid: str, kind: str, path: Path, minor: int, deep: bool
+    rep: ValidationReport, sid: str, kind: str, path: Path, minor: int, deep: bool,
+    version: int = 1,
 ) -> dict[str, Any]:
     import zarr
 
@@ -149,6 +172,7 @@ def _validate_store(
     except Exception as e:  # noqa: BLE001 - report any store error
         rep.err(where, f"cannot open zarr group: {e}")
         return info
+    _check_layout(rep, where, path, version)
     n_time: int | None = None
     if "times" in g:
         t = np.asarray(g["times"][...])
@@ -330,7 +354,7 @@ def validate_dataset(root: str | Path, *, deep: bool = True) -> ValidationReport
     rep.version = f"{m.version}.{m.minor}"
     if m.format != FORMAT_NAME:
         rep.err("manifest.json", f"format must be {FORMAT_NAME!r}, got {m.format!r}")
-    if m.version != FORMAT_VERSION:
+    if m.version not in FORMAT_VERSIONS:
         rep.err("manifest.json", f"unsupported major version {m.version}")
     if m.minor >= 1:
         for key in ("sample_kind", "temporal", "domain"):
@@ -379,7 +403,7 @@ def validate_dataset(root: str | Path, *, deep: bool = True) -> ValidationReport
         kind, store = stores[0]
         if m.minor >= 1 and entry.sample_kind != kind:
             rep.err(where, f"manifest says sample_kind={entry.sample_kind!r}, store is {store}")
-        info = _validate_store(rep, entry.id, kind, sdir / store, m.minor, deep)
+        info = _validate_store(rep, entry.id, kind, sdir / store, m.minor, deep, m.version)
         any_transient |= info["temporal"] == "transient"
         max_steps = max(max_steps, info["n_steps"])
         if m.minor >= 1 and entry.temporal != info["temporal"]:

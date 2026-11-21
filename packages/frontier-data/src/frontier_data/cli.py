@@ -1044,6 +1044,73 @@ def validate_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command("layout")
+def layout_cmd(
+    dataset: Annotated[Path, typer.Argument(help="Dataset directory")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print the report as JSON")] = False,
+) -> None:
+    """Show how a dataset is stored: expanded or compact, and its number of files"""
+    from frontier_data.layout import dataset_layout
+
+    try:
+        report = dataset_layout(dataset)
+    except (OSError, ValueError, KeyError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return
+    stores = ", ".join(f"{count} {name}" for name, count in report["stores"].items() if count)
+    console.print(
+        f"{report['layout']} layout, format version {report['version']}: "
+        f"{report['files']} files; sample stores: {stores or 'none'}; "
+        f"version store: {report['version_store'] or 'none'}"
+    )
+
+
+def _convert_layout(dataset: Path, target: str, workers: int, commit: bool, as_json: bool) -> None:
+    from frontier_data import layout
+
+    change = layout.compact_dataset if target == "compact" else layout.expand_dataset
+    try:
+        report = change(dataset, workers=workers, commit=commit)
+    except (OSError, ValueError, KeyError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return
+    version = f"; recorded as version {report['version']}" if report["version"] else ""
+    console.print(
+        f"{target} layout: {report['stores']} sample stores, "
+        f"{report['files_before']} files before, {report['files_after']} after{version}"
+    )
+
+
+@app.command("compact")
+def compact_cmd(
+    dataset: Annotated[Path, typer.Argument(help="Dataset directory")],
+    workers: Annotated[int, typer.Option(min=1, help="Stores converted at the same time")] = 8,
+    no_commit: Annotated[
+        bool, typer.Option("--no-commit", help="Do not record the result as a dataset version")
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the report as JSON")] = False,
+) -> None:
+    """Store a dataset with one metadata file per sample store (format version 2)"""
+    _convert_layout(dataset, "compact", workers, not no_commit, as_json)
+
+
+@app.command("expand")
+def expand_cmd(
+    dataset: Annotated[Path, typer.Argument(help="Dataset directory")],
+    workers: Annotated[int, typer.Option(min=1, help="Stores converted at the same time")] = 8,
+    no_commit: Annotated[
+        bool, typer.Option("--no-commit", help="Do not record the result as a dataset version")
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the report as JSON")] = False,
+) -> None:
+    """Store a dataset with one metadata file per array and group (format version 1)"""
+    _convert_layout(dataset, "expanded", workers, not no_commit, as_json)
+
+
 @app.command("synth")
 def synth_cmd(
     out: Annotated[Path, typer.Argument(help="Output dataset directory")],

@@ -115,6 +115,9 @@ Run `python -m frontier_data <command> --help` for the flags.
 | `ingest meshgraphnets <name>`  | Download part of a MeshGraphNets dataset and convert it to transient meshes                                       |
 | `inspect <dataset>`            | Read catalog metadata and a bounded sample page; storage walks are opt-in                                         |
 | `cases <dataset>`              | List case ids by split and parameter range from the case index                                                    |
+| `layout <dataset>`             | Show how a dataset is stored: expanded or compact, and its number of files                                        |
+| `compact <dataset>`            | Store one metadata file per sample store (format version 2: fewer files)                                          |
+| `expand <dataset>`             | Store one metadata file per array and group again (format version 1)                                              |
 | `validate <dataset>`           | Check a dataset against the format; exits non-zero on errors                                                      |
 | `quality <dataset>`            | Run quality checks and write `quality/report.json` and `report.html`                                              |
 | `synth <out>`                  | Write a small synthetic transient dataset                                                                         |
@@ -487,8 +490,76 @@ use, it records the size, modification time and SHA-256 of the manifest it was b
 and it is built again when the manifest has changed. `--verify` compares the SHA-256 on
 every open. You can delete the file at any time. The version store does not track the
 `.frontier` directory, so the index is never part of a dataset version. When the dataset
-directory is read-only, the index is built in memory for the process. A filter accepts the
-numeric values of `parameters` and `geometry_params`; a range is inclusive.
+directory cannot be written, the index is kept in the cache directory of the user
+(`FRONTIER_CACHE_DIR`, else `XDG_CACHE_HOME/frontier`, else `~/.cache/frontier`); when
+that cannot be written either, the manifest is parsed. A filter accepts the numeric values
+of `parameters` and `geometry_params`; a range is inclusive.
+
+`Dataset` uses the index by itself. A manifest below 256 KiB is parsed when the dataset is
+opened, as before: that is faster than opening the index. A larger manifest is parsed on
+the first use of `Dataset.manifest`; until then `len(dataset)`, `sample_ids`, `entry(id)`
+and `name` are answered from an index that matches the manifest, and `select` builds the
+index when it is missing:
+
+```python
+from frontier_data import Dataset
+
+dataset = Dataset("./dataset")
+ids = dataset.select(where={"speed": (0.40, 0.45)}, split="train")
+dataset.last_route  # "index" or "manifest": where the answer came from
+```
+
+`FRONTIER_CASE_INDEX_MIN_BYTES` replaces the 256 KiB threshold (0: always use the index).
+The training reader (`frontier_train.data.FrontierDataset`) follows the same rule and
+checks the index against the SHA-256 of the manifest it hashes anyway.
+
+### Store a dataset with fewer files
+
+A sample store has one `zarr.json` per array and group: 14 metadata files beside 7 chunk
+files for one steady surface with five fields. The compact layout (format version 2) keeps
+one metadata file per store, with the document of every array and group in it, and one file
+for the sample trees of the version store. Chunk files do not change.
+
+```sh
+python -m frontier_data layout ./dataset     # expanded or compact, and the number of files
+python -m frontier_data compact ./dataset    # in place; a new version when the dataset has versions
+python -m frontier_data expand ./dataset     # the way back, byte for byte
+```
+
+```python
+from frontier_data import DatasetWriter, compact_dataset, expand_dataset
+
+DatasetWriter("./new", "study", layout="compact")  # finalize() leaves a compact dataset
+compact_dataset("./existing")
+```
+
+Every reader of this package, `arrayroute` with its three engines and the server read both
+layouts, and a dataset of version 1 needs no migration. Version 1 stays the default: a
+manifest says `"version": 2` only after `compact`, or when a writer was asked for the
+compact layout (`layout="compact"` or `FRONTIER_DATASET_LAYOUT=compact`). A reader from
+before version 2 does not read a compact dataset; `expand` converts it back.
+
+Compact a dataset when it is finished. A program that adds, renames or removes arrays in
+place needs an expanded store: call `frontier_data.layout.expand_store(store)` first.
+`validate` reports a store whose root file lists an array that is gone.
+
+### Compression level
+
+The writers compress arrays with Blosc zstd and byte shuffle. The level is a setting from
+0 to 9, 5 by default. A lower level writes faster and uses more disk. Every level is read
+by every reader, and the level is recorded in the metadata of each array.
+
+```python
+from frontier_data.dataset import compression
+
+with compression(3):
+    writer.write_surface_sample("case_0", mesh)
+```
+
+```sh
+FRONTIER_COMPRESSION_LEVEL=3 python -m frontier_data ingest ahmedml --runs 1-8 --out ./ahmed
+python -m frontier_connectors convert ./case --out ./dataset --compression-level 3
+```
 
 ### Tune a field, save the settings, reuse them
 

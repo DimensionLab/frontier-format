@@ -2,7 +2,8 @@
 
 # Frontier dataset format
 
-Normative description of `frontier-dataset` v1 and the v1.1 additions. The reference
+Normative description of `frontier-dataset` v1, the v1.1 additions and the compact layout of
+version 2. The reference
 implementation is `frontier_data` (Python) with a second reader in Rust.
 
 ## Version 1: steady surfaces (`frontier-dataset v1`)
@@ -93,6 +94,108 @@ Rust `frontier-server/src/zarr.rs`.
 Server additions: `GET .../samples/{sid}/surface?lod=&t=<index>` and
 `GET .../samples/{sid}/grid?field=&t=<index>&stride=<n>` (Arrow IPC: one row, `values`
 List<f32> + schema metadata `shape`, `dims`, `time`), `GET .../samples/{sid}/times`.
+
+## Version 2: the compact layout (`"version": 2`)
+
+Version 2 holds the same samples, arrays and values as version 1.1. It changes where
+metadata is kept, so that a dataset has fewer files. It is the data model version 2
+(`frontier_core::DATA_MODEL_VERSION`, `frontier_data.DATA_MODEL_VERSION`).
+
+- **Version 1 stays valid and is the default.** A writer emits version 1 unless the compact
+  layout is asked for. Every reader of data model 2 reads versions 1 and 2. A dataset of
+  version 1 needs no migration.
+- **A reader of data model 1 does not read version 2.** It refuses the manifest
+  (`"version": 2`) or does not find the arrays. This is why the version number changed.
+
+What changes in a dataset of version 2:
+
+1. **Sample stores.** The root `zarr.json` of a store holds the metadata document of every
+   array and group below it, as consolidated metadata in the inline form of Zarr-Python:
+
+   ```json
+   {
+     "attributes": {
+       "...": "the attributes of the store, as in version 1",
+       "frontier_layout": {
+         "metadata": "consolidated",
+         "empty": ["cell_fields/zero"]
+       }
+     },
+     "zarr_format": 3,
+     "consolidated_metadata": {
+       "kind": "inline",
+       "must_understand": false,
+       "metadata": {
+         "points": { "zarr_format": 3, "node_type": "array", "...": "..." },
+         "fields": { "zarr_format": 3, "node_type": "group", "...": "..." },
+         "fields/p": { "zarr_format": 3, "node_type": "array", "...": "..." }
+       }
+     },
+     "node_type": "group"
+   }
+   ```
+
+   The `zarr.json` files of the arrays and groups are removed. Chunk files do not change:
+   the same names, the same bytes. A directory that held only a metadata file is removed.
+   `frontier_layout.empty` lists the arrays that have no stored chunk (an array that holds
+   only its fill value).
+
+2. **Version store.** The sample trees are lines of one file, `.frontier/trees.jsonl`
+   (`{"hash": "<sha256>", "tree": {"<path>": ["<hash>", <size>]}}`), in place of one file
+   per tree under `.frontier/trees/`. Objects, versions, tags and the provenance log do not
+   change.
+
+3. **Manifest.** `"version": 2`. Nothing else changes.
+
+Rules for a reader:
+
+- The metadata of a node is its own `zarr.json` when that file exists, else its entry in the
+  root file. A store may be mixed: a writer that adds an array in place writes a node file.
+- An array that the root file lists, that has no directory and that is not in
+  `frontier_layout.empty` is an error. The store was changed after it was compacted.
+- A parsed root file may be cached. The cache must be checked against the size and the
+  modification time of the file.
+- A subtree of the version store is read from `trees/<hash>.json` when that file exists, else
+  from `trees.jsonl`.
+
+Rules for a writer:
+
+- A program that adds, renames or removes arrays in place needs an expanded store. It calls
+  `frontier_data.layout.expand_store` first, or works on a dataset of version 1.
+- `frontier-data compact DATASET` and `frontier-data expand DATASET` convert a dataset in
+  place, in both directions. Expanding gives back the files of version 1 byte for byte.
+  `frontier-data layout DATASET` reports the layout. `DatasetWriter(layout="compact")`,
+  `frontier_connectors convert --layout compact` and the environment variable
+  `FRONTIER_DATASET_LAYOUT=compact` finish a new dataset in the compact layout.
+- With a version store, the conversion is recorded as a version with the provenance
+  operation `prep.layout`. The `train-ready` tag moves to that version when the two versions
+  hold the same chunk files and the same metadata documents.
+
+A compact store is not a store of the Zarr v3 specification alone: the specification asks
+for one `zarr.json` per node, and consolidated metadata is a convention of Zarr-Python.
+Zarr-Python (3.1 or later), Zarrista and TensorStore read a compact store through
+`arrayroute.LocalReadSession`; the Rust reader is `frontier-server/src/zarr/layout.rs`. A
+tool that knows only the specification needs `frontier-data expand` first.
+
+## Compression
+
+The arrays are compressed with Blosc (zstd, byte shuffle). The level is a setting of the
+writer, from 0 to 9: `frontier_data.dataset.compression(level)` in Python, the option
+`--compression-level` of `frontier_connectors convert`, or the environment variable
+`FRONTIER_COMPRESSION_LEVEL`. The default is 5. The level is recorded in the metadata of
+each array. Every level is read by every reader, and a dataset may hold arrays of
+different levels.
+
+## Case index
+
+`<dataset>/.frontier/index/cases.sqlite` is a cache of the sample entries, the splits and
+the numeric parameters of `manifest.json`, for listing and filtering the cases of a large
+dataset without parsing the manifest. It is not part of the format: the manifest is the
+source of truth, the index records the size, modification time and SHA-256 of the manifest
+it was built from, and a reader ignores an index that does not match. It can be deleted at
+any time. For a dataset directory that cannot be written, the index is kept in the cache
+directory of the user (`FRONTIER_CACHE_DIR`, else `XDG_CACHE_HOME/frontier`, else
+`~/.cache/frontier`).
 
 ## Quality & UQ vocabulary
 

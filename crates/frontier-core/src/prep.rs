@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// The directory inside a dataset that holds its versions.
 pub const STORE_DIR: &str = ".frontier";
@@ -356,11 +357,27 @@ pub fn summarize_session(id: &str, events: &[SessionEvent]) -> SessionSummary {
     }
 }
 
+/// The files of one sample: path to content hash and size.
+type SampleTree = BTreeMap<String, TreeEntry>;
+/// The sample trees of a store in the compact layout, by hash.
+type TreesByHash = Arc<BTreeMap<String, SampleTree>>;
+/// `trees.jsonl` as it was read, with the size and modification time of the file.
+type PackedTrees = (u64, u128, TreesByHash);
+
 /// Read-only access to a dataset's `.frontier/` version store.
 #[derive(Debug, Clone)]
 pub struct VersionStore {
     root: PathBuf,
     dir: PathBuf,
+    /// `trees.jsonl` parsed once; read again when the file changes
+    packed: Arc<Mutex<Option<PackedTrees>>>,
+}
+
+/// One line of `trees.jsonl`.
+#[derive(Deserialize)]
+struct PackedTree {
+    hash: String,
+    tree: BTreeMap<String, TreeEntry>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -392,7 +409,11 @@ impl VersionStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let dir = root.join(STORE_DIR);
-        Self { root, dir }
+        Self {
+            root,
+            dir,
+            packed: Arc::default(),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -689,9 +710,54 @@ impl VersionStore {
             .collect())
     }
 
-    /// `trees/<hash>.json`: the files of one sample subtree.
+    /// The files of one sample subtree: `trees/<hash>.json`, or its line of `trees.jsonl`
+    /// in a store that keeps the trees in one file (the compact layout).
     fn subtree(&self, hash: &str) -> Result<BTreeMap<String, TreeEntry>, StoreError> {
-        self.read_json(&self.dir.join("trees").join(format!("{hash}.json")))
+        let own = self.dir.join("trees").join(format!("{hash}.json"));
+        if own.is_file() {
+            return self.read_json(&own);
+        }
+        if let Some(found) = self
+            .packed_trees()?
+            .and_then(|trees| trees.get(hash).cloned())
+        {
+            return Ok(found);
+        }
+        self.read_json(&own)
+    }
+
+    fn packed_trees(&self) -> Result<Option<TreesByHash>, StoreError> {
+        let path = self.dir.join("trees.jsonl");
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return Ok(None);
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut cached = self
+            .packed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((len, time, trees)) = cached.as_ref()
+            && (*len, *time) == (meta.len(), modified)
+        {
+            return Ok(Some(trees.clone()));
+        }
+        let mut trees = BTreeMap::new();
+        for line in self.read(&path)?.lines().filter(|l| !l.trim().is_empty()) {
+            let record: PackedTree =
+                serde_json::from_str(line).map_err(|source| StoreError::Json {
+                    path: path.clone(),
+                    source,
+                })?;
+            trees.insert(record.hash, record.tree);
+        }
+        let trees = Arc::new(trees);
+        *cached = Some((meta.len(), modified, trees.clone()));
+        Ok(Some(trees))
     }
 
     /// Every file of a version with its content hash (`samples/<id>/...` expanded).
@@ -864,6 +930,35 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn sample_trees_are_read_from_one_file_in_the_compact_layout() {
+        let (tmp, expanded) = store();
+        let head = expanded.version_file("v_b").unwrap();
+        let files = expanded.flatten(&head).unwrap();
+        let d = tmp.path().join(STORE_DIR);
+        let line = |hash: &str| {
+            let tree = std::fs::read_to_string(d.join(format!("trees/{hash}.json"))).unwrap();
+            format!(r#"{{"hash":"{hash}","tree":{tree}}}"#)
+        };
+        write(
+            &d.join("trees.jsonl"),
+            &format!("{}\n{}\n", line("t1"), line("t2")),
+        );
+        std::fs::remove_dir_all(d.join("trees")).unwrap();
+        let compact = VersionStore::new(tmp.path());
+        assert_eq!(compact.flatten(&head).unwrap(), files);
+        let first = compact.version_file("v_a").unwrap();
+        assert_eq!(
+            compact.flatten(&first).unwrap()["samples/run_1/surface.zarr/p/c/0"],
+            "h2"
+        );
+        assert_eq!(compact.lineage("samples/run_1").unwrap().len(), 2);
+        // a tree that is in neither place is an error that names the file
+        let mut broken = head.clone();
+        broken.tree.samples.insert("run_1".into(), "missing".into());
+        assert!(compact.flatten(&broken).is_err());
     }
 
     fn store() -> (tempfile::TempDir, VersionStore) {

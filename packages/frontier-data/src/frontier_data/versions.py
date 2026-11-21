@@ -7,6 +7,8 @@ Layout inside a dataset directory::
     <dataset>/.frontier/
       objects/<aa>/<sha256>      content-addressed, read-only files (zarr chunks, json, ...)
       trees/<sha256>.json        per-sample subtrees {relative path: [hash, size]}
+      trees.jsonl                compact layout: the subtrees as lines {"hash", "tree"} of one
+                                 file instead of the files of trees/ (``frontier_data.layout``)
       versions/<id>.json         {"id","parent","created_at","message","actor","op_record",
                                   "tree": {"files": {...}, "samples": {sid: tree hash}}, "stats"}
       HEAD                       current version id
@@ -45,6 +47,7 @@ from typing import Any
 
 import numpy as np
 
+from arrayroute.consolidated import consolidated_nodes, node_kind
 from arrayroute.reader import ArrayReader
 from arrayroute.session import LocalReadSession
 from frontier_data.fsutil import replace_file
@@ -188,6 +191,10 @@ class VersionStore:
         self.dir = self.root / STORE_DIR
         self.objects = self.dir / "objects"
         self.trees = self.dir / "trees"
+        #: the sample trees of a store in the compact layout: one line per tree
+        self.trees_pack = self.dir / "trees.jsonl"
+        self._packed: dict[str, dict[str, list]] | None = None
+        self._packed_stamp: tuple[int, int] | None = None
         self.versions_dir = self.dir / "versions"
         self.refs = self.dir / "refs"
         self._index: dict[str, dict[str, Any]] | None = None
@@ -211,7 +218,10 @@ class VersionStore:
         replace_file(tmp, self.dir / "HEAD")
 
     def _ensure_dirs(self) -> None:
-        for d in (self.dir, self.objects, self.trees, self.versions_dir, self.refs):
+        wanted = [self.dir, self.objects, self.versions_dir, self.refs]
+        if not self.trees_pack.exists():
+            wanted.append(self.trees)  # the compact layout has `trees.jsonl` instead
+        for d in wanted:
             d.mkdir(parents=True, exist_ok=True)
 
     # -- index -----------------------------------------------------------------------------
@@ -404,12 +414,152 @@ class VersionStore:
         text = _canonical_json(sub)
         h = sha256_bytes(text.encode())
         p = self.trees / f"{h}.json"
-        if not p.exists():
-            p.write_text(text)
+        if p.exists():
+            return h
+        if self.trees_pack.exists():
+            if h not in self._pack():
+                _unshare(self.trees_pack)
+                with open(self.trees_pack, "a") as f:
+                    f.write(f'{{"hash":"{h}","tree":{text}}}\n')
+                self._packed = None
+            return h
+        self.trees.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
         return h
 
+    def _pack(self) -> dict[str, dict[str, list]]:
+        """The trees of ``trees.jsonl`` by hash; read again when the file changed."""
+        try:
+            info = self.trees_pack.stat()
+        except FileNotFoundError:
+            return {}
+        stamp = (info.st_size, info.st_mtime_ns)
+        if self._packed is None or self._packed_stamp != stamp:
+            packed: dict[str, dict[str, list]] = {}
+            with open(self.trees_pack) as f:
+                for line in f:
+                    if line.strip():
+                        record = json.loads(line)
+                        packed[record["hash"]] = record["tree"]
+            self._packed, self._packed_stamp = packed, stamp
+        return self._packed
+
     def subtree(self, h: str) -> dict[str, list]:
-        return json.loads((self.trees / f"{h}.json").read_text())
+        p = self.trees / f"{h}.json"
+        if p.exists():
+            return json.loads(p.read_text())
+        found = self._pack().get(h)
+        if found is None:
+            raise FileNotFoundError(f"{self.dir}: no sample tree {h}")
+        return found
+
+    def pack_trees(self) -> int:
+        """Move the files of ``trees/`` into ``trees.jsonl`` (the compact layout). Later
+        commits add their trees to that file. Returns the number of trees moved."""
+        self._ensure_dirs()
+        packed = dict(self._pack())
+        files = sorted(self.trees.glob("*.json")) if self.trees.is_dir() else []
+        for p in files:
+            packed.setdefault(p.stem, json.loads(p.read_text()))
+        tmp = self.dir / "trees.jsonl.tmp"
+        with open(tmp, "w") as f:
+            for h in sorted(packed):
+                f.write(f'{{"hash":"{h}","tree":{_canonical_json(packed[h])}}}\n')
+        replace_file(tmp, self.trees_pack)
+        self._packed = None
+        for p in files:
+            p.unlink()
+        if self.trees.is_dir() and not any(self.trees.iterdir()):
+            self.trees.rmdir()
+        return len(files)
+
+    def unpack_trees(self) -> int:
+        """The inverse of :meth:`pack_trees`: one file per tree, no ``trees.jsonl``."""
+        packed = self._pack()
+        if not self.trees_pack.exists():
+            return 0
+        self.trees.mkdir(parents=True, exist_ok=True)
+        written = 0
+        for h, tree in packed.items():
+            p = self.trees / f"{h}.json"
+            if not p.exists():
+                p.write_text(_canonical_json(tree))
+                written += 1
+        self.trees_pack.unlink()
+        self._packed = None
+        return written
+
+    def commit_layout(self, layout: str) -> str | None:
+        """Record a change of the storage layout (``frontier_data.layout``) as a version.
+
+        The ``train-ready`` tag moves to the new version when it was on the old head and
+        the two versions hold the same arrays: every file that is not Zarr metadata has
+        the same hash, every array and group has the same metadata document, and the
+        manifest differs in its ``version`` only. A provenance note records the move.
+        """
+        head = self.head
+        rec = self.append_provenance(
+            {
+                "kind": "op",
+                "op": "prep.layout",
+                "op_version": "1.0.0",
+                "params": {"layout": layout},
+                "input_version": head,
+                "summary": f"{layout} layout; chunk files and array metadata unchanged",
+                "actor": {"kind": "system", "name": "frontier_data.layout"},
+            }
+        )
+        v = self.commit(f"{layout} layout", op_record=rec,
+                        actor={"kind": "system", "name": "frontier_data.layout"})
+        if v is None:
+            return head
+        self._update_record_output(rec, v.id)
+        if head is not None and self.tags().get(GATE_TAG) == head and self._same_arrays(
+                self.version(head), v):
+            self.tag(GATE_TAG, v.id)
+            self.append_provenance(
+                {
+                    "kind": "note",
+                    "version": v.id,
+                    "tag": GATE_TAG,
+                    "from_version": head,
+                    "note": (
+                        f"{GATE_TAG} tag followed the layout change: {v.id} holds the same "
+                        f"chunk files and array metadata as {head}"
+                    ),
+                }
+            )
+        return v.id
+
+    def _same_arrays(self, a: Version, b: Version) -> bool:
+        """Whether two versions differ only in where the Zarr metadata is kept."""
+
+        def content(v: Version) -> tuple[dict[str, str], dict[str, Any], dict[str, Any]]:
+            data: dict[str, str] = {}
+            nodes: dict[str, Any] = {}
+            manifest: dict[str, Any] = {}
+            for path, entry in self.flatten(v).items():
+                if path == "manifest.json":
+                    manifest = json.loads(self.object_path(entry.hash).read_text())
+                    manifest.pop("version", None)
+                elif path.endswith("/zarr.json"):
+                    node = json.loads(self.object_path(entry.hash).read_text())
+                    base = path[: -len("/zarr.json")]
+                    block = node.pop("consolidated_metadata", None) or {}
+                    for sub_path, child in (block.get("metadata") or {}).items():
+                        child = dict(child)
+                        child.pop("consolidated_metadata", None)
+                        nodes.setdefault(f"{base}/{sub_path}", child)
+                    attributes = node.get("attributes")
+                    if isinstance(attributes, dict) and "frontier_layout" in attributes:
+                        node["attributes"] = {k: x for k, x in attributes.items()
+                                              if k != "frontier_layout"}
+                    nodes[base] = node
+                else:
+                    data[path] = entry.hash
+            return data, nodes, manifest
+
+        return content(a) == content(b)
 
     def flatten(self, v: Version) -> Tree:
         """Full ``{path: FileEntry}`` of a version."""
@@ -522,8 +672,15 @@ class VersionStore:
         allow_empty: bool = False,
         workers: int = 8,
     ) -> Version | None:
-        """Record the working tree as a new version (``None`` when nothing changed)."""
+        """Record the working tree as a new version (``None`` when nothing changed).
+
+        In a dataset of the compact layout (manifest ``version`` 2), a sample store that
+        got node files since it was compacted is compacted again first, so that a
+        version of such a dataset always has one metadata file per store. A store whose
+        root file lists an array that is gone is refused: see ``frontier_data.layout``.
+        """
         self._ensure_dirs()
+        self._keep_compact()
         tree = self.scan(progress, workers=workers)
         vid = self.version_id(tree)
         parent = self.head
@@ -591,6 +748,21 @@ class VersionStore:
             }
         )
         return v
+
+    def _keep_compact(self) -> None:
+        """Fold the node files that an in-place writer added to the stores of a compact
+        dataset back into the root files. Nothing is done for a dataset of version 1."""
+        from frontier_data import layout
+
+        try:
+            manifest = json.loads((self.root / "manifest.json").read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(manifest, dict) or manifest.get("version") != layout.COMPACT_VERSION:
+            return
+        for store in layout.sample_stores(self.root):
+            if layout.store_layout(store) != "compact":
+                layout.compact_store(store)
 
     def status(self) -> Status:
         head = self.head
@@ -865,6 +1037,17 @@ class VersionStore:
                     removed_trees += 1
                     if not dry_run:
                         p.unlink()
+        packed = self._pack()
+        dead = [h for h in packed if h not in live_trees]
+        removed_trees += len(dead)
+        if dead and not dry_run:
+            tmp = self.dir / "trees.jsonl.tmp"
+            with open(tmp, "w") as f:
+                for h in sorted(packed):
+                    if h in live_trees:
+                        f.write(f'{{"hash":"{h}","tree":{_canonical_json(packed[h])}}}\n')
+            replace_file(tmp, self.trees_pack)
+            self._packed = None
         return {
             "removed_objects": removed,
             "freed_bytes": freed,
@@ -1129,8 +1312,10 @@ def _diff_manifest(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _array_dirs(sub: dict[str, list]) -> dict[str, str]:
-    """``{store/array/path: store}`` for every zarr array in a sample subtree."""
+def _array_dirs(sub: dict[str, list], base: Path | None = None) -> dict[str, str]:
+    """``{store/node/path: store}`` for every Zarr node below the root of a store in a
+    sample subtree. ``base`` is the sample directory: the nodes of a compact store have no
+    file of their own and are read from the root file of the store."""
     out: dict[str, str] = {}
     for p in sub:
         if p.endswith("/zarr.json"):
@@ -1138,6 +1323,23 @@ def _array_dirs(sub: dict[str, list]) -> dict[str, str]:
             store = d.split("/", 1)[0]
             if "/" in d:
                 out[d] = store
+            elif base is not None:
+                for node in consolidated_nodes(base / store):
+                    out.setdefault(f"{store}/{node}", store)
+    return out
+
+
+def _node_documents(base: Path, present: dict[str, str]) -> dict[str, Any]:
+    """The metadata document of every node of ``present``, from its file or the root file."""
+    out: dict[str, Any] = {}
+    for directory, store in present.items():
+        own = base / directory / "zarr.json"
+        if own.is_file():
+            out[directory] = json.loads(own.read_text())
+        else:
+            node = dict(consolidated_nodes(base / store).get(directory[len(store) + 1:]) or {})
+            node.pop("consolidated_metadata", None)
+            out[directory] = node
     return out
 
 
@@ -1145,11 +1347,21 @@ def _diff_sample_arrays(
     da: Path, db: Path, sub_a: dict[str, list], sub_b: dict[str, list],
     percentile_samples: int, session: LocalReadSession,
 ) -> dict[str, Any]:
-    arrays_a, arrays_b = _array_dirs(sub_a), _array_dirs(sub_b)
+    arrays_a, arrays_b = _array_dirs(sub_a, da), _array_dirs(sub_b, db)
     changed: set[str] = set()
+    documents_a, documents_b = _node_documents(da, arrays_a), _node_documents(db, arrays_b)
     for p in set(sub_a) | set(sub_b):
         ea, eb = sub_a.get(p), sub_b.get(p)
         if ea is not None and eb is not None and ea[0] == eb[0]:
+            continue
+        if p.endswith("/zarr.json"):
+            # A metadata file. Where the document of a node is kept (its own file, or
+            # the root file of a compact store) is not a change of the node: the
+            # documents decide. The root file of a store can describe every node.
+            node = p[: -len("/zarr.json")]
+            nodes = ([d for d in set(arrays_a) | set(arrays_b) if d.startswith(node + "/")]
+                     if "/" not in node else [node])
+            changed.update(d for d in nodes if documents_a.get(d) != documents_b.get(d))
             continue
         # a changed file belongs to the deepest array directory that contains it
         parts = p.split("/")
@@ -1165,11 +1377,10 @@ def _diff_sample_arrays(
     ) -> ArrayReader | None:
         if directory not in present:
             return None
-        metadata = json.loads((base / directory / "zarr.json").read_text())
-        if metadata.get("node_type") == "group":
-            return None
         store = present[directory]
         key = directory[len(store) + 1:]
+        if node_kind(base / store, key) != "array":
+            return None
         return session.open(base / store, key)
 
     out: dict[str, Any] = {}

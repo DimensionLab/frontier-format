@@ -46,7 +46,12 @@ def test_parallel_and_sequential_writes_store_the_same_files(tmp_path, monkeypat
     assert _files(tmp_path / "parallel-mesh") == _files(tmp_path / "sequential-mesh")
 
 
-def test_the_block_waits_for_every_array_and_raises_the_first_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("direct", ["1", "0"])
+def test_the_block_waits_for_every_array_and_raises_the_first_failure(
+        tmp_path, monkeypatch, direct):
+    from frontier_data import direct_write
+
+    monkeypatch.setenv(direct_write.DIRECT_ENV, direct)  # both ways of storing an array
     monkeypatch.setattr(dataset_module, "WRITE_THREADS", 4)
     group: Any = zarr.open_group(str(tmp_path / "a.zarr"), mode="w", zarr_format=3)
     values = np.arange(3000, dtype=np.float32).reshape(1000, 3)
@@ -68,7 +73,10 @@ def test_the_block_waits_for_every_array_and_raises_the_first_failure(tmp_path, 
 
     with pytest.raises(RefusedError), parallel_array_writes():
         array = _write_array(group, "ok", values)
-        monkeypatch.setattr(type(array), "__setitem__", refuse)
+        if direct == "1":
+            monkeypatch.setattr(direct_write, "_is_fill", refuse)
+        else:
+            monkeypatch.setattr(type(array), "__setitem__", refuse)
         _write_array(group, "bad", values)
     monkeypatch.undo()
     # the next write outside a block is sequential and complete on return

@@ -287,6 +287,13 @@
           "title": "Read Threads",
           "type": "integer"
         },
+        "decode_threads": {
+          "default": 0,
+          "maximum": 64,
+          "minimum": 0,
+          "title": "Decode Threads",
+          "type": "integer"
+        },
         "cache_samples": {
           "default": true,
           "title": "Cache Samples",

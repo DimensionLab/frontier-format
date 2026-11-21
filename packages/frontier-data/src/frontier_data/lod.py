@@ -406,6 +406,11 @@ def add_mesh_lods(
         if len(existing) > 1 and not force:
             out[sid] = existing
             continue
+        from frontier_data.layout import expand_store
+
+        if expand_store(store_path)["nodes"]:
+            # arrays are added in place: a compact store gets its node files back first
+            g = zarr.open_group(str(store_path), mode="r+")
         points = np.asarray(g["points"][...], dtype=np.float32)
         cells = np.asarray(g["cells"][...])
         ctypes = np.asarray(g["cell_types"][...]) if "cell_types" in g else None
@@ -433,5 +438,8 @@ def add_mesh_lods(
         log.info(msg)
         if log_fn:
             log_fn(msg)
-    (root / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    # through a temporary file: in a versioned dataset the manifest is a read-only hardlink
+    tmp = root / "manifest.json.tmp"
+    tmp.write_text(json.dumps(manifest, indent=1))
+    replace_file(tmp, root / "manifest.json")
     return out

@@ -10,7 +10,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const DATASET_FORMAT: &str = "frontier-dataset";
+/// The manifest `version` of a dataset with one `zarr.json` per array and group. It is
+/// what a manifest without a `version` means, and what the writers emit by default.
 pub const DATASET_FORMAT_VERSION: u32 = 1;
+/// The manifest `version` of a dataset in the compact layout: one `zarr.json` per sample
+/// store, which holds the metadata of every array and group of the store.
+pub const DATASET_COMPACT_FORMAT_VERSION: u32 = 2;
+/// Every manifest `version` this code reads.
+pub const DATASET_FORMAT_VERSIONS: [u32; 2] =
+    [DATASET_FORMAT_VERSION, DATASET_COMPACT_FORMAT_VERSION];
 
 /// One entry of `manifest.json#samples`. `path` is relative to the dataset root.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +55,11 @@ pub struct DatasetManifest {
 }
 
 impl DatasetManifest {
+    /// Whether this code reads a dataset of this manifest's `version`.
+    pub fn version_supported(&self) -> bool {
+        DATASET_FORMAT_VERSIONS.contains(&self.version)
+    }
+
     fn extra_str(&self, key: &str) -> Option<&str> {
         self.extra.get(key).and_then(|v| v.as_str())
     }
@@ -145,6 +158,22 @@ mod tests {
         assert_eq!(m.temporal(), "steady");
         assert_eq!(m.n_steps(), 1);
         assert!(m.domain().is_none() && m.license().is_none() && m.hub_id().is_none());
+    }
+
+    #[test]
+    fn both_format_versions_are_read_and_a_later_one_is_not() {
+        let manifest = |version: u32| -> DatasetManifest {
+            serde_json::from_str(&format!(
+                r#"{{"format":"frontier-dataset","version":{version},"name":"a"}}"#
+            ))
+            .unwrap()
+        };
+        assert!(manifest(1).version_supported() && manifest(2).version_supported());
+        assert!(!manifest(3).version_supported());
+        assert_eq!(
+            crate::DATA_MODEL_VERSION,
+            *DATASET_FORMAT_VERSIONS.iter().max().unwrap()
+        );
     }
 
     #[test]

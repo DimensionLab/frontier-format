@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reader/writer for the ``frontier-dataset`` v1 / v1.1 directory layout.
+"""Reader/writer for the ``frontier-dataset`` v1 / v1.1 / v2 directory layout.
 
 v1.1 (``docs/spec/dataset-format.md``) adds ``mesh.zarr``, ``grid.zarr`` and ``points.zarr``
 samples, transient arrays (time first, ``times``, ``dims`` attrs, bounded time chunks) and
@@ -16,16 +16,21 @@ live in :mod:`frontier_data.arrays` and are re-exported here.
   quality/report.json, quality/report.html
   pipeline.json                 # the pipeline that produced the dataset
 ```
+
+Version 2 is the same data in the compact layout (:mod:`frontier_data.layout`): one
+``zarr.json`` per sample store instead of one per array and group. This module reads both
+versions and writes version 1 unless the compact layout is asked for.
 """
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import shutil
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -35,16 +40,26 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from pydantic import BaseModel, Field
 
+from frontier_data import direct_write
 from frontier_data.fsutil import replace_file
 from frontier_data.mesh import SurfaceMesh
 
 if TYPE_CHECKING:
     from arrayroute.session import LocalReadSession
     from frontier_data.arrays import Sample
+    from frontier_data.case_index import CaseCatalog, Range
 
 FORMAT_NAME = "frontier-dataset"
+#: the version a dataset is written with by default: every reader since 1.0 opens it
 FORMAT_VERSION = 1
 FORMAT_MINOR = 1
+#: the version of a dataset in the compact layout (``frontier_data.layout``)
+COMPACT_FORMAT_VERSION = 2
+#: every manifest ``version`` this package reads
+FORMAT_VERSIONS = (FORMAT_VERSION, COMPACT_FORMAT_VERSION)
+#: the data model this package implements; the same number as
+#: ``frontier_core::DATA_MODEL_VERSION``
+DATA_MODEL_VERSION = 2
 SAMPLE_KINDS = ("surface", "mesh", "grid", "point_cloud")
 TEMPORAL_KINDS = ("steady", "transient")
 DOMAINS = ("cfd", "structural", "thermal", "multiphysics", "materials", "geophysical", "other")
@@ -196,10 +211,56 @@ class Manifest(BaseModel):
 # -- zarr ---------------------------------------------------------------------------------
 
 
+#: Blosc zstd level of the arrays the writers store. Level 5 is the default of every
+#: dataset written so far. A lower level writes faster and uses more disk; every level
+#: is read by every reader.
+COMPRESSION_LEVEL = 5
+#: environment variable that replaces ``COMPRESSION_LEVEL`` for a process
+COMPRESSION_LEVEL_ENV = "FRONTIER_COMPRESSION_LEVEL"
+_level: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "frontier_compression_level", default=None)
+
+
+def _checked_level(value: Any, source: str) -> int:
+    try:
+        level = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{source} must be an integer from 0 to 9, got {value!r}") from exc
+    if isinstance(value, bool) or not 0 <= level <= 9:
+        raise ValueError(f"{source} must be an integer from 0 to 9, got {value!r}")
+    return level
+
+
+def compression_level() -> int:
+    """The Blosc zstd level the next array is written with: the level of an enclosing
+    :func:`compression` block, else ``FRONTIER_COMPRESSION_LEVEL``, else 5. Level 0 stores
+    the bytes without compression (byte shuffle still applies)."""
+    current = _level.get()
+    if current is not None:
+        return current
+    text = os.environ.get(COMPRESSION_LEVEL_ENV, "").strip()
+    return _checked_level(text, COMPRESSION_LEVEL_ENV) if text else COMPRESSION_LEVEL
+
+
+@contextmanager
+def compression(level: int | None) -> Iterator[None]:
+    """Write the arrays created inside the block with this Blosc zstd level (0 to 9).
+    ``None`` changes nothing. The level is that of the calling thread and of the array
+    writes it starts; it does not change how an array is read."""
+    if level is None:
+        yield
+        return
+    token = _level.set(_checked_level(level, "compression level"))
+    try:
+        yield
+    finally:
+        _level.reset(token)
+
+
 def _compressors() -> list[Any]:
     from zarr.codecs import BloscCodec
 
-    return [BloscCodec(cname="zstd", clevel=5, shuffle="shuffle")]
+    return [BloscCodec(cname="zstd", clevel=compression_level(), shuffle="shuffle")]
 
 
 def _write_array(
@@ -215,21 +276,34 @@ def _write_array(
     if chunks is None:
         chunks = (min(CHUNK_ROWS, max(data.shape[0], 1)),) + tuple(data.shape[1:])
     chunks = tuple(max(int(c), 1) for c in chunks)
-    arr = group.create_array(
-        name,
-        shape=data.shape,
-        dtype=data.dtype,
-        chunks=chunks,
-        shards=shards,
-        compressors=_compressors(),
-        chunk_key_encoding={"name": "default", "configuration": {"separator": "."}},
-    )
+    attributes = {"dims": list(dims)} if dims is not None else None
+    store: Callable[[], None]
+    directory = (direct_write.local_directory(group)
+                 if direct_write.enabled() and data.ndim and len(chunks) == data.ndim
+                 and "/" not in name and direct_write.supported(data.dtype, shards) else None)
+    if directory is not None and not (directory / name).exists():
+        # The same files as the library's, without its calls: see `direct_write`.
+        arr, store = direct_write.create_array(
+            directory / name, data, chunks, level=compression_level(), attributes=attributes)
+    else:
+        if isinstance(group, direct_write.DirectGroup):
+            import zarr
 
-    def store() -> None:
-        if data.size:
-            arr[...] = data
-        if dims is not None:
-            arr.attrs["dims"] = list(dims)
+            group = zarr.open_group(str(group.directory), mode="r+")
+        arr = group.create_array(
+            name,
+            shape=data.shape,
+            dtype=data.dtype,
+            chunks=chunks,
+            shards=shards,
+            compressors=_compressors(),
+            chunk_key_encoding={"name": "default", "configuration": {"separator": "."}},
+            attributes=attributes,
+        )
+
+        def store() -> None:
+            if data.size:
+                arr[...] = data
 
     batch: _WriteBatch | None = getattr(_ACTIVE, "batch", None)
     if batch is None:
@@ -276,7 +350,17 @@ def parallel_array_writes() -> Iterator[None]:
         batch.pool.shutdown(wait=True, cancel_futures=True)
 
 
-def _write_mesh_group(group: Any, mesh: SurfaceMesh) -> None:
+def _mesh_attributes(mesh: SurfaceMesh) -> dict[str, Any]:
+    return {
+        "n_points": mesh.n_points,
+        "n_faces": mesh.n_faces,
+        "area": mesh.area,
+        "bounds": list(mesh.bounds),
+    }
+
+
+def _write_mesh_arrays(group: Any, mesh: SurfaceMesh) -> None:
+    """The arrays of one level of a surface. The attributes of ``group`` are the caller's."""
     with parallel_array_writes():
         _write_array(group, "points", mesh.points.astype(np.float32))
         _write_array(group, "faces", mesh.faces.astype(np.int32))
@@ -288,39 +372,53 @@ def _write_mesh_group(group: Any, mesh: SurfaceMesh) -> None:
             cfields = group.create_group("cell_fields")
             for name, arr in mesh.cell_fields.items():
                 _write_array(cfields, name, arr.astype(np.float32), dims=["cell", "component"])
-    group.attrs.update(
-        {
-            "n_points": mesh.n_points,
-            "n_faces": mesh.n_faces,
-            "area": mesh.area,
-            "bounds": list(mesh.bounds),
-        }
-    )
+
+
+def _write_mesh_group(group: Any, mesh: SurfaceMesh) -> None:
+    _write_mesh_arrays(group, mesh)
+    group.attrs.update(_mesh_attributes(mesh))
 
 
 def write_surface(path: Path, lods: dict[int, SurfaceMesh]) -> None:
     """Write ``surface.zarr`` (zarr v3, blosc/zstd). Level 0 lives at the root, others under
     ``lod/<level>``."""
-    import zarr
-
     if 0 not in lods:
         raise ValueError("LOD level 0 (full mesh) is required")
     if path.exists():
         shutil.rmtree(path)
+    attributes = {
+        **_mesh_attributes(lods[0]),
+        "lod_levels": sorted(lods),
+        "format": f"{FORMAT_NAME}/surface",
+        "sample_kind": "surface",
+        "version": FORMAT_VERSION,
+        "minor": FORMAT_MINOR,
+        "temporal": "steady",
+    }
+    if direct_write.enabled():
+        # Every group is written once, with its attributes: no call of the Zarr library.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        root = direct_write.DirectGroup(path, attributes)
+        with parallel_array_writes():
+            _write_mesh_arrays(root, lods[0])
+            lod_group = root.create_group("lod")
+            for level in sorted(lods):
+                if level != 0:
+                    _write_mesh_arrays(
+                        lod_group.create_group(str(level), _mesh_attributes(lods[level])),
+                        lods[level])
+        return
+    import zarr
+
     root = zarr.open_group(str(path), mode="w", zarr_format=3)
     with parallel_array_writes():
-        _write_mesh_group(root, lods[0])
+        _write_mesh_arrays(root, lods[0])
         lod_group = root.create_group("lod")
         for level in sorted(lods):
             if level == 0:
                 continue
             _write_mesh_group(lod_group.create_group(str(level)), lods[level])
-    root.attrs["lod_levels"] = sorted(lods)
-    root.attrs["format"] = f"{FORMAT_NAME}/surface"
-    root.attrs["sample_kind"] = "surface"
-    root.attrs["version"] = FORMAT_VERSION
-    root.attrs["minor"] = FORMAT_MINOR
-    root.attrs["temporal"] = "steady"
+    root.attrs.update(attributes)
 
 
 def read_surface(
@@ -427,9 +525,18 @@ class DatasetWriter:
         citation: str | None = None,
         hub_id: str | None = None,
         time_units: str = "s",
+        layout: str | None = None,
     ) -> None:
+        from frontier_data.layout import LAYOUTS, default_layout
+
         if domain not in DOMAINS:
             raise ValueError(f"domain must be one of {DOMAINS}, got {domain!r}")
+        #: ``expanded`` (format version 1) or ``compact`` (version 2): what
+        #: :meth:`finalize` leaves on disk. ``None``: ``FRONTIER_DATASET_LAYOUT``, else
+        #: ``expanded``.
+        self.layout = default_layout() if layout is None else layout
+        if self.layout not in LAYOUTS:
+            raise ValueError(f"layout must be one of {LAYOUTS}, got {layout!r}")
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "samples").mkdir(exist_ok=True)
@@ -553,6 +660,11 @@ class DatasetWriter:
                     t0=min((t.t0 for t in times), default=0.0),
                 )
         write_json(self.root / "manifest.json", self.manifest.model_dump())
+        if self.layout == "compact":
+            from frontier_data.layout import compact_dataset
+
+            compact_dataset(self.root, commit=False)
+            self.manifest.version = COMPACT_FORMAT_VERSION
         return self.manifest
 
 
@@ -562,6 +674,17 @@ def read_entry_meta(root: Path, entry: SampleEntry) -> SampleMeta | None:
     if not path.exists():
         return None
     return SampleMeta.model_validate(json.loads(path.read_text()))
+
+
+def _declared_format(manifest: Path) -> str | None:
+    """The ``format`` of a manifest from its first bytes, without parsing the file; ``None``
+    when it is not there (the writers put it first)."""
+    import re
+
+    with open(manifest, "rb") as stream:
+        head = stream.read(4096)
+    found = re.search(rb'^\s*\{\s*"format"\s*:\s*"([^"\\]*)"', head)
+    return found.group(1).decode("utf-8", "replace") if found else None
 
 
 def _natural_key(s: str) -> tuple[Any, ...]:
@@ -574,37 +697,166 @@ def _natural_key(s: str) -> tuple[Any, ...]:
 
 
 class Dataset:
-    """Read access to a ``frontier-dataset`` v1 / v1.1 directory."""
+    """Read access to a ``frontier-dataset`` v1 / v1.1 / v2 directory.
+
+    A small ``manifest.json`` is parsed and validated when the dataset is opened. A
+    manifest of ``frontier_data.case_index.INDEX_MIN_BYTES`` or more is parsed on the
+    first use of :attr:`manifest`. Until then the name, the count, the ids and single
+    entries are answered from the case index of the dataset when one matches the
+    manifest on disk, and :meth:`select` builds that index when it is missing. The
+    manifest stays the source of truth: the index is never used once the manifest is
+    parsed, and never when it does not match the file.
+    """
 
     def __init__(self, root: str | Path) -> None:
+        from frontier_data.case_index import index_min_bytes
+
         self.root = Path(root)
         mpath = self.root / "manifest.json"
         if not mpath.exists():
             raise FileNotFoundError(f"{mpath} not found: not a frontier-dataset directory")
-        self.manifest = Manifest.model_validate(json.loads(mpath.read_text()))
-        if self.manifest.format != FORMAT_NAME:
-            raise ValueError(f"unexpected dataset format {self.manifest.format!r}")
+        self._manifest: Manifest | None = None
+        self._catalog: CaseCatalog | None = None
+        self._known: tuple[int, set[str]] | None = None
+        #: where the last listing or filter was answered from: ``manifest`` or ``index``
+        self.last_route = "manifest"
+        fmt: str | None = None
+        if mpath.stat().st_size >= index_min_bytes():
+            catalog = self._cases(build=False)
+            fmt = (catalog.header.get("format", FORMAT_NAME) if catalog is not None
+                   else _declared_format(mpath))
+        if fmt is None:  # a small manifest, or one whose format is not near its start
+            fmt = self.manifest.format
+        if fmt != FORMAT_NAME:
+            raise ValueError(f"unexpected dataset format {fmt!r}")
 
     @classmethod
     def open(cls, root: str | Path) -> Dataset:
         return cls(root)
 
     @property
+    def manifest(self) -> Manifest:
+        """The validated manifest. Parsed on the first use for a large dataset."""
+        if self._manifest is None:
+            path = self.root / "manifest.json"
+            self._manifest = Manifest.model_validate(json.loads(path.read_text()))
+            if self._catalog is not None:
+                self._catalog.close()
+                self._catalog = None
+        return self._manifest
+
+    @manifest.setter
+    def manifest(self, value: Manifest) -> None:
+        self._manifest = value
+
+    def _cases(self, *, build: bool) -> CaseCatalog | None:
+        """The case index of the dataset while it answers for the manifest: the manifest is
+        not parsed in this process and an index that matches the file exists (or, with
+        ``build``, can be written). ``None`` means: use the parsed manifest."""
+        if self._manifest is not None:
+            return None
+        if self._catalog is None:
+            from frontier_data.case_index import CaseCatalog, CaseIndex
+
+            try:
+                index = CaseIndex.find(self.root, build=build)
+            except (OSError, ValueError, KeyError, TypeError):
+                index = None  # a manifest the index cannot hold is read as it is
+            if index is not None:
+                self._catalog = CaseCatalog.over(self.root, index)
+        return self._catalog
+
+    @property
     def name(self) -> str:
+        catalog = self._cases(build=False)
+        if catalog is not None and isinstance(catalog.header.get("name"), str):
+            return catalog.header["name"]
         return self.manifest.name
 
     @property
     def sample_ids(self) -> list[str]:
-        return self.manifest.sample_ids()
+        catalog = self._cases(build=False)
+        return catalog.ids() if catalog is not None else self.manifest.sample_ids()
 
     def __len__(self) -> int:
-        return len(self.manifest.samples)
+        catalog = self._cases(build=False)
+        return len(catalog) if catalog is not None else len(self.manifest.samples)
 
     def entry(self, sample_id: str) -> SampleEntry:
+        catalog = self._cases(build=False)
+        if catalog is not None:
+            return SampleEntry.model_validate(catalog.samples[sample_id])
         for s in self.manifest.samples:
             if s.id == sample_id:
                 return s
         raise KeyError(sample_id)
+
+    def select(
+        self,
+        *,
+        where: Mapping[str, Range | float] | None = None,
+        split: str | None = None,
+        limit: int | None = None,
+    ) -> list[str]:
+        """Ids of the samples in ``split`` whose numeric parameters match ``where``, in
+        manifest order.
+
+        ``where`` maps a name of ``parameters`` or ``geometry_params`` to a value or to an
+        inclusive ``(low, high)`` range; ``None`` leaves a side open. All conditions hold.
+        A large manifest that is not parsed in this process is answered from the case
+        index, which is built when it is missing or does not match the manifest.
+        ``last_route`` says which one answered.
+        """
+        from frontier_data.case_index import index_min_bytes
+
+        large = (self.root / "manifest.json").stat().st_size >= index_min_bytes()
+        catalog = self._cases(build=True) if large else None
+        if catalog is not None:
+            self.last_route = "index"
+            return catalog.ids(where=where, split=split, limit=limit)
+        self.last_route = "manifest"
+        return self._select_parsed(where or {}, split, limit)
+
+    def _select_parsed(
+        self, where: Mapping[str, Range | float], split: str | None, limit: int | None,
+    ) -> list[str]:
+        """:meth:`select` on the parsed manifest, which is the truth also before it is
+        saved."""
+        manifest = self.manifest
+        if split is not None and split not in manifest.splits:
+            raise KeyError(f"no split {split!r}; this dataset has {sorted(manifest.splits)}")
+        members = set(manifest.splits[split]) if split is not None else None
+        tests = []
+        for name, wanted in where.items():
+            low, high = wanted if isinstance(wanted, tuple) else (wanted, wanted)
+            tests.append((name, None if low is None else float(low),
+                          None if high is None else float(high)))
+        if tests:
+            if self._known is None or self._known[0] != len(manifest.samples):
+                self._known = (len(manifest.samples), {
+                    name for s in manifest.samples
+                    for name in (*s.parameters, *s.geometry_params)})
+            for name, _, _ in tests:
+                if name not in self._known[1]:
+                    raise KeyError(f"no numeric parameter {name!r}; this dataset has "
+                                   f"{sorted(self._known[1])}")
+        found: list[str] = []
+        for s in manifest.samples:
+            if members is not None and s.id not in members:
+                continue
+            for name, low, high in tests:
+                value = s.parameters.get(name)
+                if value is None:
+                    value = s.geometry_params.get(name)
+                if (value is None or value != value or value in (float("inf"), float("-inf"))
+                        or (low is not None and value < low)
+                        or (high is not None and value > high)):
+                    break
+            else:
+                found.append(s.id)
+                if limit is not None and len(found) >= limit:
+                    break
+        return found
 
     def sample_dir(self, sample_id: str) -> Path:
         """The directory of a sample. The manifest's ``path`` is data: an absolute path, a
@@ -666,6 +918,9 @@ class Dataset:
 
     def save_manifest(self) -> None:
         write_json(self.root / "manifest.json", self.manifest.model_dump())
+        if self._catalog is not None:
+            self._catalog.close()
+            self._catalog = None  # the index on disk describes the file before this write
 
     def size_bytes(self) -> int:
         return sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())

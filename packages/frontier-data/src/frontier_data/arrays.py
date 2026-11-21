@@ -300,9 +300,9 @@ def _root_attrs(root: Any, kind: str, times: np.ndarray | None, extra: Mapping[s
             dtype=np.float64,
             chunks=times.shape,
             chunk_key_encoding={"name": "default", "configuration": {"separator": "."}},
+            attributes={"dims": ["time"]},
         )
         arr[...] = times
-        arr.attrs["dims"] = ["time"]
 
 
 def _jsonable(v: Any) -> Any:
@@ -681,6 +681,17 @@ def _write_grid_array(
         shards=layout.shards,
         compressors=_compressors(),
         chunk_key_encoding={"name": "default", "configuration": {"separator": "."}},
+        # written with the array: one metadata file, not three versions of it
+        attributes={
+            "dims": dims,
+            "storage_layout": {
+                "algorithm": GRID_LAYOUT_ALGORITHM,
+                "requested_steps_per_chunk": steps_per_chunk,
+                "max_auto_time_steps": policy.max_time_steps,
+                "chunk_bytes_limit": policy.chunk_bytes,
+                "shard_bytes_limit": policy.shard_bytes,
+            },
+        },
     )
     copy_blocks(
         source,
@@ -690,14 +701,6 @@ def _write_grid_array(
         buffer_bytes=budget,
         cancelled=cancelled,
     )
-    arr.attrs["dims"] = dims
-    arr.attrs["storage_layout"] = {
-        "algorithm": GRID_LAYOUT_ALGORITHM,
-        "requested_steps_per_chunk": steps_per_chunk,
-        "max_auto_time_steps": policy.max_time_steps,
-        "chunk_bytes_limit": policy.chunk_bytes,
-        "shard_bytes_limit": policy.shard_bytes,
-    }
 
 
 def write_grid_sample(
@@ -982,8 +985,10 @@ def write_surface_sample(
             store = zarr.open_group(str(root / entry.path / "surface.zarr"), mode="r+")
             sizes = {"point": full.n_points, "cell": full.n_faces}
             _write_signals(store, signals, None, 1)
-            store.attrs["static"] = _write_static(store, static, sizes, dims)
-            store.attrs.update({k: _jsonable(v) for k, v in (attrs or {}).items()})
+            store.attrs.update({
+                "static": _write_static(store, static, sizes, dims),
+                **{k: _jsonable(v) for k, v in (attrs or {}).items()},
+            })
         entry.parameters = dict(m.parameters)
         entry.group = m.group
         return entry

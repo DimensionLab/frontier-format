@@ -60,11 +60,14 @@ impl PluginManifest {
                 self.id, self.api_major, PLUGIN_API_MAJOR
             ));
         }
-        if self.data_model_version != crate::DATA_MODEL_VERSION {
+        // A plugin written for an earlier data model writes data this host reads.
+        let supported = crate::MIN_DATA_MODEL_VERSION..=crate::DATA_MODEL_VERSION;
+        if !supported.contains(&self.data_model_version) {
             return Err(format!(
-                "{} requires data model {}, host provides {}",
+                "{} requires data model {}, host provides {} to {}",
                 self.id,
                 self.data_model_version,
+                crate::MIN_DATA_MODEL_VERSION,
                 crate::DATA_MODEL_VERSION
             ));
         }
@@ -88,6 +91,11 @@ mod tests {
         assert!(manifest.check_compatibility().is_err());
         manifest.api_major = 1;
         manifest.data_model_version = crate::DATA_MODEL_VERSION + 1;
+        assert!(manifest.check_compatibility().is_err());
+        // a plugin built for the first data model still loads
+        manifest.data_model_version = crate::MIN_DATA_MODEL_VERSION;
+        assert!(manifest.check_compatibility().is_ok());
+        manifest.data_model_version = 0;
         assert!(manifest.check_compatibility().is_err());
     }
 }
