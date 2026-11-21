@@ -137,33 +137,232 @@ def test_preparation_steps_in_series_each_see_what_the_step_before_wrote(
     assert "wall_pressure" in names and not names & {"p", "pressure"}
 
 
-def test_two_preparation_steps_on_one_dataset_change_the_same_dataset(
+def _succeeded(events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The dataset output of every step that succeeded."""
+    return {
+        e["step"]: e["data"]["outputs"][0]
+        for e in events
+        if e.get("to") == "succeeded" and e["data"].get("outputs")
+    }
+
+
+def test_two_steps_that_change_one_dataset_in_place_are_refused(
     tmp_path: Path, capfd: Any
 ) -> None:
-    """Two preparation steps fed by one dataset are not two branches. A preparation step
-    changes its dataset in place, so the run applies one after the other to the same
-    directory and both steps hand on that one dataset."""
+    """Two preparation steps fed by one dataset would change one directory in an order the
+    board does not give. The run refuses both and says what to set."""
     doc = _doc(tmp_path)
     doc["nodes"] = doc["nodes"][:3] + [
         _rename("left", ["sink"], "p", "pressure"),
         _rename("right", ["sink"], "p", "wall_pressure"),
     ]
+    assert not run_board(doc, workers=1)
+    events = _events(capfd.readouterr().out)
+    for step, other in (("left", "right"), ("right", "left")):
+        failed = next(e for e in events if e.get("step") == step and e.get("to") == "failed")
+        line = failed["data"]["error"]["line"]
+        assert other in line and "write a new dataset" in line
+    sink = _succeeded(events)["sink"]
+    assert _field_names(Path(sink["name"])) >= {"p"}
+
+
+def _branches(tmp_path: Path, mode: str, **merge: Any) -> dict[str, Any]:
+    """sink -> left and right (each a branch with its own change) -> merge."""
+    doc = _doc(tmp_path)
+    left = _rename("left", ["sink"], "p", "pressure")
+    left["params"]["text"] = json.dumps(
+        {
+            "name": "left",
+            "steps": [
+                {"op": "prep.fields.rename", "params": {"map": {"p": "pressure"}}},
+                {"op": "prep.mesh.transform", "params": {"scale": 2.0}},
+            ],
+        }
+    )
+    right = _rename("right", ["sink"], "p", "wall_pressure")
+    for node in (left, right):
+        node["params"]["output"] = "new"
+    doc["nodes"] = doc["nodes"][:3] + [
+        right,
+        left,
+        {
+            "id": "join",
+            "kind": "merge",
+            "inputs": ["left", "right"],
+            "params": {
+                "base": "left",
+                "sources": [{"step": "right"}],
+                "mode": mode,
+                "params": json.dumps(merge),
+                "output_name": "joined",
+            },
+        },
+    ]
+    return doc
+
+
+def test_branches_write_their_own_datasets_and_a_merge_joins_their_fields(
+    tmp_path: Path, capfd: Any
+) -> None:
+    from frontier_data.dataset import Dataset
+    from frontier_data.versions import VersionStore
+
+    doc = _branches(tmp_path, "fields")
     assert run_board(doc, workers=1)
     events = _events(capfd.readouterr().out)
-    out = {
-        e["step"]: e["data"]["outputs"][0]
-        for e in events
-        if e.get("to") == "succeeded" and e["step"] in ("sink", "left", "right")
+    out = _succeeded(events)
+    dirs = {step: Path(out[step]["name"]) for step in ("sink", "left", "right", "join")}
+    # four directories: no two steps wrote the same one
+    assert len(set(dirs.values())) == 4
+    assert dirs["join"] == (tmp_path / "datasets" / "joined").resolve()
+    # the merge ran after both branches
+    order = [e["step"] for e in events if e.get("to") == "running"]
+    assert order.index("join") > max(order.index("left"), order.index("right"))
+    # each branch holds its own change, and the source holds none
+    assert _field_names(dirs["sink"]) == {"p"} | (_field_names(dirs["sink"]) - {"p"})
+    assert "p" in _field_names(dirs["sink"])
+    assert not _field_names(dirs["sink"]) & {"pressure", "wall_pressure"}
+    left, right = _field_names(dirs["left"]), _field_names(dirs["right"])
+    assert "pressure" in left and not left & {"p", "wall_pressure"}
+    assert "wall_pressure" in right and not right & {"p", "pressure"}
+    # the merged dataset has the field of each branch, and the geometry of its base
+    assert {"pressure", "wall_pressure"} <= _field_names(dirs["join"])
+    sid = Dataset(dirs["sink"]).sample_ids[0]
+    source_pts = Dataset(dirs["sink"]).sample(sid).points()
+    assert (Dataset(dirs["join"]).sample(sid).points() == 2.0 * source_pts).all()
+    assert (Dataset(dirs["right"]).sample(sid).points() == source_pts).all()
+    taken = Dataset(dirs["join"]).sample(sid).field("wall_pressure")
+    assert (taken == Dataset(dirs["right"]).sample(sid).field("wall_pressure")).all()
+
+    # lineage: every dataset says what it came from, with the version it read
+    stores = {step: VersionStore(d) for step, d in dirs.items()}
+    names = {step: Dataset(d).manifest.name for step, d in dirs.items()}
+    assert names["join"] == "joined" and names["left"] == f"{names['sink']}-left"
+    sink_head = stores["sink"].head
+    assert out["sink"].get("version") in (None, sink_head)
+    for step in ("left", "right"):
+        ops = [r for r in stores[step].provenance("op")]
+        made = next(r for r in ops if r["op"] == "prep.dataset.branch")
+        assert made["input_version"] == sink_head
+        assert made["stats"]["source"] == {
+            "dataset": names["sink"], "path": str(dirs["sink"]), "version": sink_head,
+        }  # fmt: skip
+        # the history of the source is in the branch: its first own version follows it
+        log = [v.id for v in stores[step].log()]
+        assert sink_head in log and log[0] == stores[step].head == out[step]["version"]
+    join_ops = [r for r in stores["join"].provenance("op")]
+    assert [r["op"] for r in join_ops][-2:] == ["prep.dataset.branch", "prep.dataset.merge_fields"]
+    assert join_ops[-2]["stats"]["source"]["version"] == stores["left"].head
+    merged = join_ops[-1]
+    assert merged["stats"]["source"] == {
+        "dataset": names["right"], "path": str(dirs["right"]), "version": stores["right"].head,
+    }  # fmt: skip
+    assert merged["stats"]["fields"] == ["wall_pressure"]
+    assert merged["input_version"] == join_ops[-2].get("output_version", merged["input_version"])
+    manifest = json.loads((dirs["join"] / "manifest.json").read_text())
+    assert manifest["stats"]["branch"]["from"]["dataset"] == names["left"]
+    # the chain of versions of the merged dataset goes back to the source through the base
+    chain = [v.id for v in stores["join"].log()]
+    assert stores["left"].head in chain and sink_head in chain
+
+    # the board runs again: each branch starts from its source again, with the same result
+    heads = {step: store.head for step, store in stores.items()}
+    # the steps that made the source are reused, as the server does for a run from a step
+    doc["run"]["steps"] = {
+        "src": {"action": "cached"},
+        "read": {"action": "cached"},
+        "sink": {"action": "cached", "outputs": [out["sink"]]},
     }
-    # both steps hand on the directory the sink wrote, at the same version
-    assert out["left"]["name"] == out["right"]["name"] == out["sink"]["name"]
-    assert out["left"]["version"] == out["right"]["version"]
-    # the step that ran first renamed the field; the other found no field `p` and did
-    # nothing, so its result is not in the dataset
-    order = [e["step"] for e in events if e.get("to") == "running" and e["step"] != "sink"]
-    assert order[-2:] == ["left", "right"]
-    names = _field_names(Path(out["sink"]["name"]))
-    assert "pressure" in names and not names & {"p", "wall_pressure"}
+    assert run_board(doc, workers=1)
+    again = _succeeded(_events(capfd.readouterr().out))
+    assert {s: Path(again[s]["name"]) for s in ("left", "right", "join")} == {
+        s: dirs[s] for s in ("left", "right", "join")
+    }
+    assert again["join"]["version"] == heads["join"] and again["left"]["version"] == heads["left"]
+
+
+def test_a_merge_of_samples_keeps_the_samples_of_every_branch(tmp_path: Path, capfd: Any) -> None:
+    from frontier_data.dataset import Dataset
+
+    doc = _branches(tmp_path, "samples", prefix="right/", require_same_units=False)
+    assert run_board(doc, workers=1)
+    out = _succeeded(_events(capfd.readouterr().out))
+    join, left = Dataset(out["join"]["name"]), Dataset(out["left"]["name"])
+    assert len(join.sample_ids) == 2 * len(left.sample_ids)
+    assert set(left.sample_ids) < set(join.sample_ids)
+    assert {f"right/{sid}" for sid in left.sample_ids} < set(join.sample_ids)
+    # a conflict of sample ids stops the merge unless a rule is set
+    clash = _branches(tmp_path / "clash", "samples", prefix="")
+    assert not run_board(clash, workers=1)
+    events = _events(capfd.readouterr().out)
+    failed = next(e for e in events if e.get("step") == "join" and e.get("to") == "failed")
+    assert "exists in both datasets" in failed["data"]["error"]["line"]
+    kept = _branches(tmp_path / "kept", "samples", prefix="", on_conflict="replace")
+    assert run_board(kept, workers=1)
+    out = _succeeded(_events(capfd.readouterr().out))
+    names = _field_names(Path(out["join"]["name"]))
+    # every sample of the base was replaced by the one of the other branch
+    assert "wall_pressure" in names and "pressure" not in names
+
+
+def test_the_same_step_on_another_board_gets_a_dataset_of_its_own(
+    tmp_path: Path, capfd: Any
+) -> None:
+    """Two boards of one project with a step of the same id: each branch has its own
+    directory, a run of one board does not replace the dataset of the other, and each
+    board finds its own branch again."""
+    doc = _branches(tmp_path, "fields")
+    assert run_board(doc, workers=1)
+    first = _succeeded(_events(capfd.readouterr().out))
+    other = _branches(tmp_path, "fields")
+    other["run"]["board"] = "Another board"
+    other["run"]["steps"] = {
+        "src": {"action": "cached"},
+        "read": {"action": "cached"},
+        "sink": {"action": "cached", "outputs": [first["sink"]]},
+    }
+    # the merged dataset has a name the node chose: another board cannot take it
+    assert not run_board(other, workers=1)
+    events = _events(capfd.readouterr().out)
+    second = _succeeded(events)
+    for step in ("left", "right"):
+        assert second[step]["name"] == first[step]["name"] + "-2"
+        assert json.loads(Path(second[step]["name"], "manifest.json").read_text())[
+            "name"
+        ].endswith(f"-{step}-2")
+    failed = next(e for e in events if e.get("step") == "join" and e.get("to") == "failed")
+    line = failed["data"]["error"]["line"]
+    assert line == (
+        "A dataset named joined exists and is not the dataset of this step. "
+        "Choose another name for the new dataset."
+    )
+    assert (Path(first["join"]["name"]) / "manifest.json").is_file()
+    # with a name of its own it runs, and a second run finds the same directories
+    other["nodes"][-1]["params"]["output_name"] = "joined elsewhere"
+    assert run_board(other, workers=1)
+    third = _succeeded(_events(capfd.readouterr().out))
+    assert {s: third[s]["name"] for s in ("left", "right")} == {
+        s: second[s]["name"] for s in ("left", "right")
+    }
+    assert third["join"]["name"].endswith("joined-elsewhere")
+    # the first board still finds its own
+    doc["run"]["steps"] = other["run"]["steps"]
+    assert run_board(doc, workers=1)
+    again = _succeeded(_events(capfd.readouterr().out))
+    assert {s: again[s]["name"] for s in ("left", "right", "join")} == {
+        s: first[s]["name"] for s in ("left", "right", "join")
+    }
+
+
+def test_a_merge_without_its_datasets_fails_with_what_is_missing(
+    tmp_path: Path, capfd: Any
+) -> None:
+    doc = _branches(tmp_path, "fields")
+    doc["nodes"][-1]["params"]["sources"] = []
+    assert not run_board(doc, workers=1)
+    events = _events(capfd.readouterr().out)
+    failed = next(e for e in events if e.get("step") == "join" and e.get("to") == "failed")
+    assert "Nothing to merge" in failed["data"]["error"]["line"]
 
 
 def test_steps_report_running_progress_and_outputs_and_a_failure_skips_what_follows(

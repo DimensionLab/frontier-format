@@ -47,6 +47,7 @@ PROGRESS_INTERVAL_S = 0.25
 STEP_KINDS = (
     "import",
     "recipe",
+    "merge",
     "training_run",
     "inference",
     "evaluate",
@@ -567,10 +568,98 @@ class BoardRun:
             return
         self.succeeded(step, self._dataset_out(str(out)))
 
+    # -- preparation branches ----------------------------------------------------------------
+    def _reads(self, node: dict[str, Any]) -> list[str]:
+        """What a preparation step reads, as keys that are equal for the same dataset: the
+        step that writes it, else the dataset its parameters name."""
+        p = node["params"]
+        if node["kind"] == "merge":
+            keys = [f"step:{p['base']}"] if p.get("base") else []
+            if not keys and p.get("dataset"):
+                keys.append(f"dataset:{p['dataset']}")
+            for source in p.get("sources") or []:
+                if source.get("step"):
+                    keys.append(f"step:{source['step']}")
+                elif source.get("dataset"):
+                    keys.append(f"dataset:{source['dataset']}")
+            return keys
+        feed = next((i for i in node.get("inputs", []) if i in self.by_id), None)
+        if feed is not None:
+            return [f"step:{feed}"]
+        return [f"dataset:{p['dataset']}"] if p.get("dataset") else []
+
+    def _shared_with(self, node: dict[str, Any]) -> list[str]:
+        """The other preparation steps of the board that read a dataset this step reads."""
+        mine = set(self._reads(node))
+        return sorted(
+            n["id"]
+            for n in self.nodes
+            if n["id"] != node["id"]
+            and n["kind"] in ("recipe", "merge")
+            and mine & set(self._reads(n))
+        )
+
+    def _branch(
+        self, step: str, source: str, name: str
+    ) -> tuple[str, list[tuple[list[str], dict[str, str]]]] | None:
+        """Where the dataset of a step that writes a new dataset goes, and the commands
+        that make it a branch of ``source``: a copy that shares the files and the history,
+        so nothing the step does reaches ``source``. ``None`` (and the step has failed)
+        when the name the step chose is held by something else."""
+        try:
+            parent = json.loads((Path(source) / "manifest.json").read_text(encoding="utf-8"))
+            parent_name = str(parent.get("name") or Path(source).name)
+        except (OSError, ValueError):
+            parent_name = Path(source).name
+        root = Path(self.info.get("datasets_dir") or "datasets")
+        # the board is in the key, so a step with the same id on another board cannot
+        # replace this branch
+        key = f"{self.info.get('board') or ''}/{step}"
+        own = name.strip() or f"{parent_name}-{step}"
+        out = (root / _slug(own)).resolve()
+        if not name.strip():
+            # a name the step did not choose: when another step holds it (the same step id
+            # on another board), take the next free one, and find it again on the next run
+            for n in range(2, 100):
+                if not out.exists() or _branch_step(out) == key:
+                    break
+                own = f"{parent_name}-{step}-{n}"
+                out = (root / _slug(own)).resolve()
+        if out.exists() and _branch_step(out) != key:
+            # said here in one line: the tool says the same over several lines
+            self.failed(
+                step,
+                f"A dataset named {own} exists and is not the dataset of this step. "
+                "Choose another name for the new dataset.",
+            )
+            return None
+        commands: list[tuple[list[str], dict[str, str]]] = []
+        if not (Path(source) / ".frontier").is_dir():
+            commands.append((["frontier_prep", "versions", "init", source], {}))
+        commands.append(
+            (
+                [
+                    "frontier_prep", "branch", source, "--out", str(out),
+                    "--name", own, "--step", key, "--replace",
+                ],  # fmt: skip
+                {},
+            )
+        )
+        return str(out), commands
+
     def run_recipe(self, node: dict[str, Any]) -> None:
         step, p = node["id"], node["params"]
         dataset = self._dataset_in(node)
         if not dataset:
+            return
+        new = str(p.get("output") or "in_place") == "new"
+        shared = self._shared_with(node)
+        if shared and not new:
+            self.failed(
+                step,
+                f"This step and {', '.join(shared)} read the same dataset, and this step "
+                "changes it in place. Set this step to write a new dataset.",
+            )
             return
         try:
             recipe = json.loads(str(p.get("text") or "").strip() or "{}")
@@ -586,40 +675,117 @@ class BoardRun:
         path = work / "recipe.json"
         path.write_text(json.dumps(recipe, indent=2), encoding="utf-8")
         commands: list[tuple[list[str], dict[str, str]]] = []
-        if not (Path(dataset) / ".frontier").is_dir():
+        if new:
+            made = self._branch(step, dataset, str(p.get("output_name") or ""))
+            if made is None:
+                return
+            dataset, commands = made
+        elif not (Path(dataset) / ".frontier").is_dir():
             commands.append((["frontier_prep", "versions", "init", dataset], {}))
-        result = work / "result.json"
-        commands.append(
-            (
-                [
-                    "frontier_prep",
-                    "recipe",
-                    "run",
-                    str(path),
-                    "--dataset",
-                    dataset,
-                    "--result-file",
-                    str(result),
-                ],
-                {},
-            )
-        )
-        if not self._tools(step, "The recipe", commands):
+        if commands and not self._tools(step, "The recipe", commands):
             return
+        if self._recipe(step, "The recipe", path, dataset):
+            self.succeeded(step, self._dataset_out(dataset))
+
+    def _recipe(self, step: str, what: str, path: Path, dataset: str) -> bool:
+        """Run a recipe file on a dataset. When it stops, the step fails with the op that
+        stopped it and why (the result file says more than the last line of the tool)."""
+        result = path.with_name("result.json")
+        result.unlink(missing_ok=True)
+        argv = ["frontier_prep", "recipe", "run", str(path), "--dataset", dataset]
+        code, last = self._child(
+            step, [sys.executable, "-m", *argv, "--result-file", str(result)], {}
+        )
         try:
             done = json.loads(result.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            done = {}
+            done = None
+        if done is None:
+            if code == 0:
+                return True
+            self.failed(step, self._reason(step, last) or f"{what} ended with exit code {code}")
+            return False
+        if done.get("ok", False) and code == 0:
+            return True
         stopped = next(
             (s for s in done.get("steps", []) if s.get("status") in ("failed", "blocked")),
+            {},
+        )
+        why = stopped.get("error") or "it did not finish"
+        self.failed(step, f"{stopped.get('op') or what}: {one_line(why)}")
+        return False
+
+    def _output_dir(self, step: str) -> str | None:
+        """The dataset directory a step of this run wrote, or reuses."""
+        return next(
+            (
+                str(o.get("name"))
+                for o in self.outputs.get(step, [])
+                if str(o.get("kind", "")).startswith("dataset") and o.get("name")
+            ),
             None,
         )
-        if not done.get("ok", False):
-            why = (stopped or {}).get("error") or "it did not finish"
-            op = (stopped or {}).get("op") or "the recipe"
-            self.failed(step, f"{op}: {one_line(why)}")
+
+    def run_merge(self, node: dict[str, Any]) -> None:
+        """Join preparation branches: a new dataset that starts as a branch of the base,
+        then takes fields or samples from each source in the order of ``sources``."""
+        step, p = node["id"], node["params"]
+        base = self._output_dir(str(p["base"])) if p.get("base") else p.get("dataset_dir")
+        if not base:
+            self.failed(step, "No dataset reaches the base input. Wire a dataset into it.")
             return
-        self.succeeded(step, self._dataset_out(dataset))
+        sources: list[str] = []
+        for source in p.get("sources") or []:
+            found = (
+                self._output_dir(str(source["step"])) if source.get("step") else source.get("dir")
+            )
+            if not found:
+                named = source.get("step") or source.get("dataset")
+                self.failed(step, f"The dataset of {named} is not available to merge.")
+                return
+            sources.append(str(found))
+        if not sources:
+            self.failed(step, "Nothing to merge. Wire one or more datasets into the merge input.")
+            return
+        mode = str(p.get("mode") or "fields")
+        op = {"fields": "prep.dataset.merge_fields", "samples": "prep.dataset.merge"}.get(mode)
+        if op is None:
+            self.failed(step, f"Merge mode {mode} is not known. Choose fields or samples.")
+            return
+        raw = p.get("params") or {}
+        try:
+            params = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except ValueError as exc:
+            self.failed(step, f"The merge parameters are not valid JSON ({exc}).")
+            return
+        if not isinstance(params, dict):
+            self.failed(step, "The merge parameters are not one JSON object.")
+            return
+        params.pop("source", None)
+        made = self._branch(step, str(base), str(p.get("output_name") or ""))
+        if made is None:
+            return
+        out, commands = made
+        work = self._work(step)
+        work.mkdir(parents=True, exist_ok=True)
+        recipe = {
+            "name": str(p.get("name") or "merge"),
+            "steps": [
+                {
+                    "op": op,
+                    "params": {**params, "source": source},
+                    "message": f"merge {mode} from {Path(source).name}",
+                }
+                for source in sources
+            ],
+        }
+        path = work / "recipe.json"
+        path.write_text(json.dumps(recipe, indent=2), encoding="utf-8")
+        if not self._tools(step, "The merge", commands):
+            return
+        if not self._recipe(step, "The merge", path, out):
+            return
+        self.succeeded(step, self._dataset_out(out))
 
     def _base_in(self, node: dict[str, Any]) -> tuple[bool, str | None]:
         """The model a training step starts from: `(asked for one, what to pass as --base)`.
@@ -1330,6 +1496,7 @@ class BoardRun:
         runners = {
             "import": self.run_import,
             "recipe": self.run_recipe,
+            "merge": self.run_merge,
             "training_run": self.run_training,
             "inference": self.run_inference,
             "evaluate": self.run_evaluate,
@@ -1403,6 +1570,15 @@ def _waits_for_a_case(params: dict[str, Any]) -> bool:
     fields = params.get("fields")
     typed = bool(fields) if isinstance(fields, dict | list) else bool(str(fields or "").strip())
     return not typed and not str(params.get("table") or "").strip()
+
+
+def _branch_step(directory: Path) -> str | None:
+    """The step a directory is the branch of (`frontier_prep.branches`), or `None`."""
+    try:
+        doc = json.loads((directory / ".frontier" / "branch.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return str(doc.get("step")) if isinstance(doc, dict) and doc.get("step") else None
 
 
 def _version(out_dir: str) -> dict[str, Any]:

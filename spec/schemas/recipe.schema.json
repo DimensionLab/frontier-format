@@ -62,6 +62,7 @@
             "prep.dataset.coverage",
             "prep.dataset.dedup",
             "prep.dataset.merge",
+            "prep.dataset.merge_fields",
             "prep.dataset.select",
             "prep.dataset.split",
             "prep.dataset.summarize",
@@ -201,6 +202,25 @@
             "properties": {
               "params": {
                 "$ref": "#/$defs/op_prep_dataset_merge"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "prep.dataset.merge_fields"
+              }
+            },
+            "required": [
+              "op"
+            ]
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "$ref": "#/$defs/op_prep_dataset_merge_fields"
               }
             }
           }
@@ -1013,10 +1033,12 @@
         },
         "on_conflict": {
           "default": "fail",
+          "description": "A sample id that both datasets have: fail (stop), skip (keep this dataset's sample), rename (keep both; the incoming one gets `~<source name>`), or replace (take the incoming sample).",
           "enum": [
             "fail",
             "skip",
-            "rename"
+            "rename",
+            "replace"
           ],
           "title": "On Conflict",
           "type": "string"
@@ -1042,6 +1064,84 @@
         "on_conflict",
         "require_same_units",
         "merge_splits"
+      ]
+    },
+    "op_prep_dataset_merge_fields": {
+      "title": "prep.dataset.merge_fields",
+      "description": "",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "description": "Path of the dataset to take fields from.",
+          "title": "Source",
+          "type": "string"
+        },
+        "fields": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Fields to take. Default: every field of the source sample that this dataset's sample does not have.",
+          "title": "Fields"
+        },
+        "on_conflict": {
+          "default": "fail",
+          "description": "A named field that both samples have: fail (stop), ours (keep this dataset's field), theirs (take the incoming field), or rename (keep both; the incoming one gets `suffix`).",
+          "enum": [
+            "fail",
+            "ours",
+            "theirs",
+            "rename"
+          ],
+          "title": "On Conflict",
+          "type": "string"
+        },
+        "suffix": {
+          "default": "_merged",
+          "description": "Added to an incoming name on rename.",
+          "title": "Suffix",
+          "type": "string"
+        },
+        "on_missing_sample": {
+          "default": "skip",
+          "description": "A sample of this dataset that the source does not have.",
+          "enum": [
+            "fail",
+            "skip"
+          ],
+          "title": "On Missing Sample",
+          "type": "string"
+        },
+        "on_mismatch": {
+          "default": "fail",
+          "description": "An incoming field whose size does not fit this sample (the two samples have different points or cells): fail, or skip the field.",
+          "enum": [
+            "fail",
+            "skip"
+          ],
+          "title": "On Mismatch",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object",
+      "x-order": [
+        "source",
+        "fields",
+        "on_conflict",
+        "suffix",
+        "on_missing_sample",
+        "on_mismatch"
       ]
     },
     "Predicate": {
@@ -1076,7 +1176,12 @@
         "value"
       ],
       "title": "Predicate",
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "key",
+        "op",
+        "value"
+      ]
     },
     "op_prep_dataset_select": {
       "title": "prep.dataset.select",
@@ -2228,6 +2333,106 @@
         "values"
       ]
     },
+    "QualityThresholds": {
+      "additionalProperties": false,
+      "description": "The limits of the checks that compare one number with a warn and a fail limit. A\nresult at or above the warn limit warns; at or above the fail limit it fails.",
+      "properties": {
+        "area_warn": {
+          "default": 0.02,
+          "description": "area_sum: relative difference of the surface area from its reference.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Area Warn",
+          "type": "number"
+        },
+        "area_fail": {
+          "default": 0.1,
+          "description": "area_sum: fails from here.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Area Fail",
+          "type": "number"
+        },
+        "force_warn": {
+          "default": 0.02,
+          "description": "force_consistency: relative error of the integrated drag coefficient.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Force Warn",
+          "type": "number"
+        },
+        "force_fail": {
+          "default": 0.05,
+          "description": "force_consistency: fails from here.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Force Fail",
+          "type": "number"
+        },
+        "freestream_warn": {
+          "default": 0.05,
+          "description": "freestream_consistency: relative difference of the far-field speed.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Freestream Warn",
+          "type": "number"
+        },
+        "freestream_fail": {
+          "default": 0.25,
+          "description": "freestream_consistency: fails from here.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Freestream Fail",
+          "type": "number"
+        },
+        "bounds_warn": {
+          "default": 0.0001,
+          "description": "field_bounds: part of the values outside the declared bounds.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Bounds Warn",
+          "type": "number"
+        },
+        "bounds_fail": {
+          "default": 0.001,
+          "description": "field_bounds: fails from here.",
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Bounds Fail",
+          "type": "number"
+        },
+        "z_warn": {
+          "default": 3.5,
+          "description": "field_outliers: robust z-score of a field's mean, lowest or highest value.",
+          "maximum": 20,
+          "minimum": 0,
+          "title": "Z Warn",
+          "type": "number"
+        },
+        "z_fail": {
+          "default": 6.0,
+          "description": "field_outliers: robust z-score of a field's mean; it fails only in a dataset of 30 samples or more.",
+          "maximum": 20,
+          "minimum": 0,
+          "title": "Z Fail",
+          "type": "number"
+        }
+      },
+      "title": "QualityThresholds",
+      "type": "object",
+      "x-order": [
+        "area_warn",
+        "area_fail",
+        "force_warn",
+        "force_fail",
+        "freestream_warn",
+        "freestream_fail",
+        "bounds_warn",
+        "bounds_fail",
+        "z_warn",
+        "z_fail"
+      ]
+    },
     "ReadSettings": {
       "additionalProperties": false,
       "properties": {
@@ -2263,13 +2468,37 @@
         }
       },
       "title": "ReadSettings",
-      "type": "object"
+      "type": "object",
+      "x-order": [
+        "engine",
+        "read_strategy",
+        "gather_workers",
+        "tensorstore_threads",
+        "tensorstore_cache_bytes",
+        "immutable"
+      ]
     },
     "op_prep_quality_check": {
       "title": "prep.quality.check",
       "description": "",
       "additionalProperties": false,
       "properties": {
+        "thresholds": {
+          "$ref": "#/$defs/QualityThresholds",
+          "description": "Limits of the checks that compare one number with a warn and a fail limit. The values used are recorded with the version.",
+          "default": {
+            "area_warn": 0.02,
+            "area_fail": 0.1,
+            "force_warn": 0.02,
+            "force_fail": 0.05,
+            "freestream_warn": 0.05,
+            "freestream_fail": 0.25,
+            "bounds_warn": 0.0001,
+            "bounds_fail": 0.001,
+            "z_warn": 3.5,
+            "z_fail": 6.0
+          }
+        },
         "statistics_workspace_mib": {
           "default": 32,
           "description": "Exact-statistics scratch per worker in MiB, additional to read buffers.",
@@ -2326,6 +2555,7 @@
       },
       "type": "object",
       "x-order": [
+        "thresholds",
         "statistics_workspace_mib",
         "reader",
         "read_buffer_mib",

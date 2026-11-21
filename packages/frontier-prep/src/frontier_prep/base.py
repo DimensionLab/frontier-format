@@ -30,11 +30,11 @@ import logging
 import os
 import shutil
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -53,10 +53,12 @@ from frontier_prep.op import (
     FieldDiff,
     Judgment,
     Machine,
+    Measure,
     OpWarning,
     Params,
     Plan,
     Preview,
+    PriorStep,
     Render,
     Result,
     Selection,
@@ -64,11 +66,13 @@ from frontier_prep.op import (
     Timing,
     now_iso,
 )
-from frontier_prep.preview import compare_changes
+from frontier_prep.preview import choose_samples, compare_changes, within_bytes
 
 log = logging.getLogger(__name__)
 
 MAX_RECORDED_CHANGES = 2000
+#: a preview lists at most this many changes of the dataset-level step
+MAX_PREVIEW_CHANGES = 200
 #: a preview rebuilds stale LOD levels only below this level-0 face count (a 2M-face cascade
 #: takes several seconds per sample); above it the preview says so in ``notes``
 PREVIEW_LOD_MAX_FACES = 300_000
@@ -150,6 +154,15 @@ class BaseOp:
     per_sample: ClassVar[bool] = True
     #: ops that only read (quality checks) never create a version unless they add assertions
     read_only: ClassVar[bool] = False
+    #: what the temporary copy of a preview holds: ``samples`` (the chosen samples and a
+    #: manifest of them) or ``manifest`` (the manifest of every sample and the files of the
+    #: chosen ones, for an op that reads the manifest and not the arrays)
+    preview_scope: ClassVar[Literal["samples", "manifest"]] = "samples"
+    #: why the op has no preview on data (empty: it has one)
+    preview_unavailable: ClassVar[str] = ""
+    #: False for an op that changes no data a later step reads (a check, a report): as an
+    #: earlier step of a recipe it is not applied before a preview
+    preview_prior: ClassVar[bool] = True
     source: str = "builtin"
 
     # -- hooks ---------------------------------------------------------------------------------
@@ -190,6 +203,12 @@ class BaseOp:
         from frontier_prep.render import default_renders
 
         return default_renders(before, after, changes)
+
+    def measures(self, params: Any, assertions: list[Assertion]) -> list[Measure]:
+        """Where each sample lies against the limits of this op's checks (previews). An op
+        whose checks compare a number with a warn and a fail limit returns one entry for
+        each such result."""
+        return []
 
     def after_commit(self, ref: DatasetRef, params: Any, result: Result) -> None:
         """Hook after the version is committed (tags that must follow the output version)."""
@@ -235,30 +254,81 @@ class BaseOp:
     def estimate_seconds(self, ref: DatasetRef, sids: list[str], params: Any) -> float | None:
         return None
 
-    def preview(self, dataset: Any, params: Any, *, sample: Selection | None = None) -> Preview:
+    def preview(
+        self,
+        dataset: Any,
+        params: Any,
+        *,
+        sample: Selection | None = None,
+        before: Sequence[tuple[str, dict[str, Any]]] = (),
+    ) -> Preview:
+        """The op applied to a few samples in a temporary copy, compared with the samples
+        before it. ``before`` are the steps of a recipe in front of this op (op id and
+        parameters): they are applied to the copy first, so the comparison starts from the
+        data as it is after them. The copy is bounded in samples, bytes and time
+        (``Selection``) and is removed when the preview ends, also when it fails."""
         ref = as_ref(dataset)
         p = self.coerce(params)
         sel = sample or Selection()
         t = Stopwatch()
         plan = self.plan(ref, p)
-        planned = self.plan_samples(ref, p) if self.per_sample else []
-        sids = list(sel.samples) if sel.samples else planned[: sel.max_samples]
-        sids = [s for s in sids if s in planned][: sel.max_samples]
+        bounds: dict[str, Any] = {
+            "max_samples": sel.max_samples,
+            "max_bytes": sel.max_bytes,
+            "time_budget_s": sel.time_budget_s,
+            "bytes": 0,
+        }
+        if self.preview_unavailable:
+            return Preview(
+                plan=plan,
+                samples_total=len(ref.sample_ids()),
+                elapsed_s=t(),
+                unavailable=self.preview_unavailable,
+                bounds=bounds,
+            )
+        # with steps before it, what the op takes is known only after they ran: choose from
+        # every sample then
+        candidates = (
+            self.plan_samples(ref, p) if self.per_sample and not before else ref.sample_ids()
+        )
+        chosen, selection = choose_samples(ref, candidates, sel)
+        chosen, bounds["bytes"], left_out = within_bytes(ref, chosen, sel.max_bytes)
         diffs: list[FieldDiff] = []
         renders: list[Render] = []
         notes: list[str] = []
+        if left_out:
+            notes.append(
+                f"{len(left_out)} sample(s) left out: with them the copy would be larger than "
+                f"{sel.max_bytes} bytes ({', '.join(left_out[:3])})"
+            )
         stats: dict[str, Any] = {}
         truncated = False
         outcomes: list[SampleOutcome] = []
+        prior: list[PriorStep] = []
+        manifest_changes: list[Change] = []
+        full = self.preview_scope == "manifest"
         with tempfile.TemporaryDirectory(prefix="fprep-preview-") as tmp:
+            base = ref
+            if before:
+                work = Path(tmp) / "before"
+                _scratch_dataset(ref, work, chosen, full_manifest=full)
+                prior = _apply_prior(work, before, sel, t)
+                base = DatasetRef(work)
+                try:
+                    plan = self.plan(base, p)
+                except Exception as exc:  # noqa: BLE001 - previews report, never raise
+                    notes.append(f"plan after the steps before: {type(exc).__name__}: {exc}")
+            planned = self.plan_samples(base, p) if self.per_sample else []
+            sids = [s for s in chosen if s in planned][: sel.max_samples]
             scratch = Path(tmp) / "ds"
-            _scratch_dataset(ref, scratch, sids)
+            linked = [s for s in chosen if (base.root / "samples" / s).is_dir()]
+            _scratch_dataset(base, scratch, linked if full else sids, full_manifest=full)
             for sid in sids:
                 if t() > sel.time_budget_s:
                     truncated = True
                     notes.append(f"time budget {sel.time_budget_s}s hit before {sid}")
                     break
-                before = ref.editor(sid)
+                before_ed = base.editor(sid)
                 after = SampleEditor(scratch / "samples" / sid, sid)
                 try:
                     out = self.apply_sample(after, p, seed=0)
@@ -275,7 +345,11 @@ class BaseOp:
                 outcomes.append(out)
                 try:
                     diffs += compare_changes(
-                        before, after, out.changes, sel, cancelled=lambda: t() > sel.time_budget_s
+                        before_ed,
+                        after,
+                        out.changes,
+                        sel,
+                        cancelled=lambda: t() > sel.time_budget_s,
                     )
                 except InterruptedError:
                     truncated = True
@@ -287,7 +361,7 @@ class BaseOp:
                 stats[sid] = out.stats
                 if sel.renders:
                     try:
-                        renders += self.renders(before, after, p, out.changes)
+                        renders += self.renders(before_ed, after, p, out.changes)
                     except Exception as exc:  # noqa: BLE001
                         notes.append(f"{sid}: render failed: {exc}")
             if not self.per_sample or outcomes:
@@ -296,22 +370,51 @@ class BaseOp:
                     mchanges, mstats = self.apply_manifest(DatasetRef(scratch), m, p, outcomes)
                     if mstats:
                         stats["manifest"] = mstats
+                    manifest_changes = mchanges[:MAX_PREVIEW_CHANGES]
                     if mchanges and not plan.changes:
                         plan.changes = mchanges
+                except FileNotFoundError as exc:
+                    if full:
+                        notes.append(
+                            "The op reads the arrays of every sample; the preview holds "
+                            f"{len(linked)} of them ({exc})"
+                        )
+                    else:
+                        notes.append(f"manifest step: FileNotFoundError: {exc}")
                 except Exception as exc:  # noqa: BLE001
                     notes.append(f"manifest step: {type(exc).__name__}: {exc}")
+            # after steps before it the copy holds the chosen samples only: the dataset
+            # says how many a run could take
+            total = len(planned) if self.per_sample and not before else len(candidates)
+        assertions = [a for o in outcomes for a in o.assertions]
+        found = list(assertions)
+        for raw in (stats.get("manifest") or {}).get("assertions") or []:
+            try:
+                found.append(Assertion.model_validate(raw))
+            except ValueError:
+                continue
+        try:
+            measures = self.measures(p, found)
+        except Exception as exc:  # noqa: BLE001
+            measures = []
+            notes.append(f"measures: {type(exc).__name__}: {exc}")
         return Preview(
             plan=plan,
-            samples=sids,
-            samples_total=len(planned) if self.per_sample else None,
+            samples=sids if self.per_sample else linked,
+            samples_total=total,
             diffs=diffs,
             stats=stats,
             renders=renders,
             elapsed_s=t(),
             truncated=truncated,
             notes=notes,
-            assertions=[a for o in outcomes for a in o.assertions],
+            assertions=assertions,
             warnings=[w for o in outcomes for w in o.warnings],
+            measures=measures,
+            prior_steps=prior,
+            selection=selection,
+            bounds=bounds,
+            manifest_changes=manifest_changes,
         )
 
     def run(self, dataset: Any, params: Any, *, ctx: Context | None = None) -> Result:
@@ -694,18 +797,104 @@ def _changed_hashes(store: VersionStore, a: str | None, b: str) -> dict[str, str
     return out
 
 
-def _scratch_dataset(ref: DatasetRef, scratch: Path, sids: Iterable[str]) -> None:
+def _scratch_dataset(
+    ref: DatasetRef, scratch: Path, sids: Iterable[str], *, full_manifest: bool = False
+) -> None:
     """A preview workspace: a manifest reduced to the selected samples plus those sample
     directories, hardlinked from the working tree (zarr chunks are never modified in place,
-    so sharing inodes is safe)."""
+    so sharing inodes is safe). ``full_manifest`` keeps the entry of every sample (for an op
+    that reads the manifest and not the arrays); the files are still those of ``sids``."""
     scratch.mkdir(parents=True)
     wanted = list(sids)
     m = read_manifest(ref.root)
-    m.samples = [e for e in m.samples if e.id in set(wanted)]
-    m.splits = {k: [i for i in v if i in set(wanted)] for k, v in m.splits.items()}
+    if not full_manifest:
+        m.samples = [e for e in m.samples if e.id in set(wanted)]
+        m.splits = {k: [i for i in v if i in set(wanted)] for k, v in m.splits.items()}
     save_manifest(scratch, m)
     for sid in wanted:
-        _link_tree(ref.ds.sample_dir(sid), scratch / "samples" / sid)
+        src = ref.ds.sample_dir(sid)
+        if src.is_dir():
+            _link_tree(src, scratch / "samples" / sid)
+
+
+def _apply_prior(
+    work: Path,
+    before: Sequence[tuple[str, dict[str, Any]]],
+    sel: Selection,
+    t: Stopwatch,
+) -> list[PriorStep]:
+    """Apply the steps in front of a previewed op to the temporary copy ``work``, the way a
+    run does but without a version store (nothing is recorded). A step that fails stays
+    failed and the next ones still run, so the result says exactly what was applied."""
+    from frontier_prep.op import get_op
+
+    out: list[PriorStep] = []
+    for i, (op_id, raw) in enumerate(before):
+        try:
+            op = get_op(op_id)
+        except KeyError:
+            out.append(PriorStep(index=i, op=op_id, status="failed", detail="unknown op"))
+            continue
+        status, detail = _apply_one_prior(work, op, raw, sel, t)
+        out.append(PriorStep(index=i, op=op_id, status=status, detail=detail))
+    return out
+
+
+def _apply_one_prior(
+    work: Path, op: Any, raw: dict[str, Any], sel: Selection, t: Stopwatch
+) -> tuple[Literal["applied", "skipped", "failed"], str]:
+    if op.read_only or not op.preview_prior:
+        return "skipped", "It changes no data a later step reads."
+    if op.preview_unavailable:
+        return "failed", op.preview_unavailable
+    late = f"The time limit of {sel.time_budget_s} s was reached."
+    if t() > sel.time_budget_s:
+        return "failed", late
+    # A copy that holds the manifest of every sample has the files of a few. A step that
+    # works on samples sees the manifest of those few while it runs; the entries of the
+    # others come back after it.
+    full = read_manifest(work)
+    held = {e.id for e in full.samples if (work / "samples" / e.id).is_dir()}
+    narrowed = op.per_sample and len(held) < len(full.samples)
+    if narrowed:
+        few = full.model_copy(deep=True)
+        few.samples = [e for e in few.samples if e.id in held]
+        few.splits = {k: [i for i in v if i in held] for k, v in few.splits.items()}
+        save_manifest(work, few)
+    try:
+        ref = DatasetRef(work)
+        p = op.coerce(raw)
+        plan = op.plan(ref, p)
+        if plan.blocking:
+            return "failed", "; ".join(w.message for w in plan.blocking)
+        planned = op.plan_samples(ref, p) if op.per_sample else []
+        outcomes: list[SampleOutcome] = []
+        for sid in planned:
+            if not (work / "samples" / sid).is_dir():
+                continue
+            if t() > sel.time_budget_s:
+                return "failed", late
+            ed = SampleEditor(work / "samples" / sid, sid)
+            o = op.apply_sample(ed, p, seed=_sample_seed(0, sid))
+            _follow_lods(ed, o, max_faces=PREVIEW_LOD_MAX_FACES)
+            outcomes.append(o)
+        manifest = read_manifest(work)
+        op.apply_manifest(ref, manifest, p, outcomes)
+        manifest = sync_manifest_fields(work, manifest)
+        if narrowed:
+            after = {e.id: e for e in manifest.samples}
+            manifest.samples = [
+                after.get(e.id, e) for e in full.samples if e.id in after or e.id not in held
+            ]
+            manifest.splits = full.splits
+            narrowed = False
+        save_manifest(work, manifest)
+    except Exception as exc:  # noqa: BLE001 - previews report, never raise
+        return "failed", f"{type(exc).__name__}: {exc}"
+    finally:
+        if narrowed:
+            save_manifest(work, full)
+    return "applied", ""
 
 
 def _link_tree(src: Path, dst: Path) -> None:

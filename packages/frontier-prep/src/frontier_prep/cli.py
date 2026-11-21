@@ -219,6 +219,25 @@ def preview_cmd(
         str | None, typer.Option(help="Preview these sample ids, comma separated")
     ] = None,
     max_samples: Annotated[int, typer.Option(help="Preview at most this many samples")] = 3,
+    choose: Annotated[
+        str, typer.Option(help="Without --samples: first, random or worst (by recorded quality)")
+    ] = "first",
+    choose_seed: Annotated[int, typer.Option(help="Seed of --choose random")] = 0,
+    before: Annotated[
+        str | None,
+        typer.Option(
+            help=(
+                "Steps applied to the temporary copy first: a JSON list of "
+                '{"op": ..., "params": ...}, or a .json file'
+            )
+        ),
+    ] = None,
+    max_bytes: Annotated[
+        int, typer.Option(help="Copy at most this many bytes of sample files")
+    ] = 2 << 30,
+    time_budget: Annotated[
+        float, typer.Option(help="Stop taking new samples after this many seconds")
+    ] = 20.0,
     max_steps: Annotated[int, typer.Option(help="Compare at most this many time steps")] = 8,
     percentile_samples: Annotated[int, typer.Option(help="Samples for percentiles only")] = 65_536,
     read_engine: Annotated[
@@ -237,10 +256,12 @@ def preview_cmd(
     op, p = _op_and_params(op_id, params, sets)
     sel = Selection.model_validate({
         "samples": samples.split(",") if samples else None, "max_samples": max_samples,
+        "choose": choose, "seed": choose_seed, "max_bytes": max_bytes,
+        "time_budget_s": time_budget,
         "max_steps": max_steps, "renders": renders, "percentile_samples": percentile_samples,
         "read_engine": read_engine, "read_buffer_bytes": read_buffer_mib << 20,
     })
-    pv = op.preview(dataset, p, sample=sel)
+    pv = op.preview(dataset, p, sample=sel, before=_steps_before(before))
     if render_dir is not None:
         render_dir.mkdir(parents=True, exist_ok=True)
         for i, r in enumerate(pv.renders):
@@ -258,6 +279,10 @@ def preview_cmd(
         f"({pv.elapsed_s:.1f}s{', truncated' if pv.truncated else ''})"
     )
     console.print(pv.plan.summary)
+    if pv.unavailable:
+        console.print(f"[yellow]no preview on data[/] {pv.unavailable}")
+    for step in pv.prior_steps:
+        console.print(f"  before: [{step.index}] {step.op}: {step.status} {step.detail}")
     for d in pv.diffs[:40]:
         line = f"  {d.target}: "
         if d.note:
@@ -279,6 +304,52 @@ def preview_cmd(
         console.print(
             f"{len(pv.renders)} render(s)"
             + (f" written to {render_dir}" if render_dir else " (use --render-dir)")
+        )
+
+
+def _steps_before(text: str | None) -> list[tuple[str, dict[str, Any]]]:
+    """The steps of ``--before``: inline JSON or a file, a list or a recipe document."""
+    if not text:
+        return []
+    p = Path(text)
+    try:
+        is_file = p.suffix == ".json" and p.exists()
+    except OSError:
+        is_file = False
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8") if is_file else text)
+    except json.JSONDecodeError as e:
+        err.print(f"[red]--before is not valid JSON[/red]: {e.msg} at character {e.pos}")
+        raise typer.Exit(1) from None
+    steps = doc.get("steps", []) if isinstance(doc, dict) else doc
+    if not isinstance(steps, list) or not all(isinstance(s, dict) and s.get("op") for s in steps):
+        err.print('[red]--before must be a list of {"op": ..., "params": ...}[/red]')
+        raise typer.Exit(1)
+    return [(str(s["op"]), dict(s.get("params") or {})) for s in steps]
+
+
+@app.command("branch")
+def branch_cmd(
+    dataset: Annotated[Path, typer.Argument(help="Dataset directory to branch from")],
+    out: Annotated[Path, typer.Option("--out", help="Write the branch here")],
+    name: Annotated[str | None, typer.Option(help="Name of the new dataset")] = None,
+    step: Annotated[str, typer.Option(help="The board step the branch belongs to")] = "",
+    replace: Annotated[
+        bool, typer.Option(help="Replace an existing branch of the same step")
+    ] = False,
+    as_json: JsonOpt = False,
+) -> None:
+    """Make an independent copy of a dataset that shares its files and its history"""
+    from frontier_prep.branches import branch
+
+    info = branch(dataset, out, name=name, step=step, replace=replace)
+    if as_json:
+        _dump(info)
+    else:
+        origin = info["from"]
+        console.print(
+            f"branch {info['name']} @ {info['version']} of "
+            f"{origin['dataset']} @ {origin['version']} -> {out}"
         )
 
 

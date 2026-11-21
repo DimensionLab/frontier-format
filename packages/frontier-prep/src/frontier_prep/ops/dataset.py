@@ -282,6 +282,7 @@ class Split(BaseOp):
     produces_assertions = True
     determinism = "seeded"
     per_sample = False
+    preview_scope = "manifest"
     Params = SplitParams
 
     def plan_manifest(self, ref: DatasetRef, params: SplitParams) -> list[Change]:
@@ -478,6 +479,8 @@ class Coverage(BaseOp):
     produces_assertions = True
     determinism = "seeded"
     per_sample = False
+    preview_scope = "manifest"
+    preview_prior = False
     read_only = True
     Params = CoverageParams
 
@@ -613,6 +616,7 @@ class Balance(BaseOp):
     )
     changes_manifest = True
     per_sample = False
+    preview_scope = "manifest"
     read_only = True
     Params = BalanceParams
 
@@ -712,6 +716,7 @@ class Select(BaseOp):
     )
     changes_manifest = True
     per_sample = False
+    preview_scope = "manifest"
     Params = SelectParams
 
     def _match(
@@ -812,7 +817,14 @@ class MergeParams(Params):
     prefix: str | None = Field(
         default=None, description="Prefix for incoming sample ids (default: source name + '/')."
     )
-    on_conflict: Literal["fail", "skip", "rename"] = "fail"
+    on_conflict: Literal["fail", "skip", "rename", "replace"] = Field(
+        default="fail",
+        description=(
+            "A sample id that both datasets have: fail (stop), skip (keep this dataset's "
+            "sample), rename (keep both; the incoming one gets `~<source name>`), or replace "
+            "(take the incoming sample)."
+        ),
+    )
     require_same_units: bool = True
     merge_splits: bool = True
 
@@ -820,7 +832,7 @@ class MergeParams(Params):
 @register
 class Merge(BaseOp):
     id = "prep.dataset.merge"
-    version = "1.0.0"
+    version = "1.1.0"
     category = "dataset"
     summary = (
         "Merge another dataset into this one with schema reconciliation (same kind, field units "
@@ -832,6 +844,10 @@ class Merge(BaseOp):
     )
     changes_manifest = True
     per_sample = False
+    preview_unavailable = (
+        "The op links the samples of a second dataset. A preview copies a few samples of "
+        "this dataset only. Plan lists the samples it adds and the conflicts it finds."
+    )
     Params = MergeParams
 
     def plan_extra(self, ref: DatasetRef, params: MergeParams) -> tuple[list[OpWarning], list[Any]]:
@@ -896,14 +912,28 @@ class Merge(BaseOp):
         have = {e.id for e in manifest.samples}
         changes = []
         added = []
+        skipped: list[str] = []
         for e in src.samples:
             sid = f"{prefix}{e.id}"
+            replaced = False
             if sid in have:
                 if params.on_conflict == "fail":
-                    raise RuntimeError(f"sample {sid} exists")
+                    raise RuntimeError(
+                        f"sample {sid} exists in both datasets; set on_conflict to skip, "
+                        "rename or replace, or set a prefix"
+                    )
                 if params.on_conflict == "skip":
+                    skipped.append(sid)
                     continue
-                sid = f"{sid}~{src.name}"
+                if params.on_conflict == "replace":
+                    replaced = True
+                    shutil.rmtree(ref.root / "samples" / sid, ignore_errors=True)
+                    manifest.samples = [x for x in manifest.samples if x.id != sid]
+                    for members in manifest.splits.values():
+                        if sid in members:
+                            members.remove(sid)
+                else:
+                    sid = f"{sid}~{src.name}"
             dst = ref.root / "samples" / sid
             _link_tree(src_root / e.path, dst)
             meta = json.loads((dst / "meta.json").read_text())
@@ -917,7 +947,9 @@ class Merge(BaseOp):
             ne = e.model_copy(update={"id": sid, "path": f"samples/{sid}"})
             manifest.samples.append(ne)
             added.append(sid)
-            changes.append(Change(target=f"samples/{sid}", action="add"))
+            changes.append(
+                Change(target=f"samples/{sid}", action="modify" if replaced else "add")
+            )
             if params.merge_splits:
                 for k, v in src.splits.items():
                     if e.id in v:
@@ -929,10 +961,271 @@ class Merge(BaseOp):
                     cur.append(k)
         manifest.samples.sort(key=lambda e: _natural(e.id))
         manifest.stats["n_samples"] = len(manifest.samples)
+        origin = merge_source(src_root)
         manifest.stats.setdefault("merged", []).append(
-            {"source": src.name, "n": len(added), "prefix": prefix}
+            {"source": src.name, "n": len(added), "prefix": prefix, "version": origin["version"]}
         )
-        return changes, {"added": len(added)}
+        return changes, {"added": len(added), "skipped": skipped[:200], "source": origin}
+
+
+def merge_source(root: Path) -> dict[str, Any]:
+    """What a merge records about the dataset it read: its name, where it is and the
+    version it had, so the lineage of the result names both sides."""
+    from frontier_data.versions import VersionStore
+
+    store = VersionStore(root)
+    return {
+        "dataset": read_manifest(root).name,
+        "path": str(root),
+        "version": store.head if store.initialized else None,
+    }
+
+
+# -- dataset.merge_fields ----------------------------------------------------------------------
+
+
+class MergeFieldsParams(Params):
+    source: str = Field(description="Path of the dataset to take fields from.")
+    fields: list[str] | None = Field(
+        default=None,
+        description=(
+            "Fields to take. Default: every field of the source sample that this dataset's "
+            "sample does not have."
+        ),
+    )
+    on_conflict: Literal["fail", "ours", "theirs", "rename"] = Field(
+        default="fail",
+        description=(
+            "A named field that both samples have: fail (stop), ours (keep this dataset's "
+            "field), theirs (take the incoming field), or rename (keep both; the incoming "
+            "one gets `suffix`)."
+        ),
+    )
+    suffix: str = Field(default="_merged", description="Added to an incoming name on rename.")
+    on_missing_sample: Literal["fail", "skip"] = Field(
+        default="skip",
+        description="A sample of this dataset that the source does not have.",
+    )
+    on_mismatch: Literal["fail", "skip"] = Field(
+        default="fail",
+        description=(
+            "An incoming field whose size does not fit this sample (the two samples have "
+            "different points or cells): fail, or skip the field."
+        ),
+    )
+
+
+@register
+class MergeFields(BaseOp):
+    id = "prep.dataset.merge_fields"
+    version = "1.0.0"
+    category = "dataset"
+    summary = (
+        "Take fields from the samples of another dataset that have the same ids, with a rule "
+        "for a field that both have."
+    )
+    when_to_use = (
+        "Joining two preparation branches of one dataset: one branch changed or added fields, "
+        "the other holds the samples that stay."
+    )
+    changes_fields = True
+    changes_manifest = True
+    Params = MergeFieldsParams
+
+    def _source(self, params: MergeFieldsParams, sid: str) -> SampleEditor | None:
+        d = Path(params.source) / "samples" / sid
+        return SampleEditor(d, sid) if (d / "meta.json").is_file() else None
+
+    def _wanted(
+        self, ed: SampleEditor, src: SampleEditor, params: MergeFieldsParams
+    ) -> list[tuple[str, str, str]]:
+        """``(incoming name, name here, what happens)`` for every field the op looks at:
+        ``add``, ``replace``, ``keep`` (ours) or ``conflict``."""
+        have = set(ed.field_names())
+        theirs = src.field_names()
+        names = params.fields if params.fields is not None else [n for n in theirs if n not in have]
+        out: list[tuple[str, str, str]] = []
+        for name in names:
+            if name not in theirs:
+                out.append((name, name, "absent"))
+            elif name not in have:
+                out.append((name, name, "add"))
+            elif params.on_conflict == "ours":
+                out.append((name, name, "keep"))
+            elif params.on_conflict == "theirs":
+                out.append((name, name, "replace"))
+            elif params.on_conflict == "rename":
+                out.append((name, f"{name}{params.suffix}", "add"))
+            else:
+                out.append((name, name, "conflict"))
+        return out
+
+    def plan_extra(
+        self, ref: DatasetRef, params: MergeFieldsParams
+    ) -> tuple[list[OpWarning], list[Any]]:
+        try:
+            src = read_manifest(Path(params.source))
+        except FileNotFoundError as exc:
+            return [OpWarning(severity="fail", code="source", message=str(exc))], []
+        w: list[OpWarning] = []
+        if src.sample_kind != ref.manifest.sample_kind:
+            w.append(
+                OpWarning(
+                    severity="fail",
+                    code="kind",
+                    message=f"sample kinds differ: {ref.manifest.sample_kind} vs {src.sample_kind}",
+                )
+            )
+        theirs = {e.id for e in src.samples}
+        missing = [e.id for e in ref.manifest.samples if e.id not in theirs]
+        if missing:
+            w.append(
+                OpWarning(
+                    severity="fail" if params.on_missing_sample == "fail" else "info",
+                    code="missing-sample",
+                    message=(
+                        f"{len(missing)} sample(s) are not in the source "
+                        f"({', '.join(missing[:5])})"
+                    ),
+                )
+            )
+        if not theirs & {e.id for e in ref.manifest.samples}:
+            w.append(
+                OpWarning(
+                    severity="fail",
+                    code="no-common-sample",
+                    message="the two datasets have no sample id in common",
+                )
+            )
+        return w, []
+
+    @staticmethod
+    def _locations(src: SampleEditor, name: str) -> list[str]:
+        """Every location the source stores the field at (a cell field can have a point
+        copy): all of them are taken, so the field is whole."""
+        point = "grid" if src.kind == "grid" else "point"
+        found = [loc for loc in (point, "cell") if name in src.field_names(loc)]
+        return found or [src.location_of(name)]
+
+    def plan_sample(self, ed: SampleEditor, params: MergeFieldsParams) -> list[Change]:
+        src = self._source(params, ed.id)
+        if src is None:
+            return []
+        out = []
+        for name, here, what in self._wanted(ed, src, params):
+            if what in ("add", "replace", "conflict"):
+                out += [
+                    Change(
+                        target=ed.target(here, location),
+                        action="add" if what == "add" else "modify",
+                        detail={"from": name, "conflict": what == "conflict"},
+                    )
+                    for location in self._locations(src, name)
+                ]
+        return out
+
+    def apply_sample(
+        self, ed: SampleEditor, params: MergeFieldsParams, *, seed: int
+    ) -> SampleOutcome:
+        src = self._source(params, ed.id)
+        if src is None:
+            if params.on_missing_sample == "fail":
+                raise RuntimeError(f"sample {ed.id} is not in the source dataset")
+            return SampleOutcome(
+                sample_id=ed.id,
+                skipped=True,
+                warnings=[
+                    OpWarning(
+                        code="missing-sample", message=f"{ed.id}: not in the source, kept as it is"
+                    )
+                ],
+            )
+        changes: list[Change] = []
+        warnings: list[OpWarning] = []
+        taken: list[str] = []
+        for name, here, what in self._wanted(ed, src, params):
+            if what == "absent":
+                warnings.append(
+                    OpWarning(code="absent", message=f"{ed.id}: the source has no field {name}")
+                )
+                continue
+            if what == "keep":
+                continue
+            if what == "conflict":
+                raise RuntimeError(
+                    f"{ed.id}: field {name} is in both datasets; set on_conflict to ours, "
+                    "theirs or rename"
+                )
+            locations = self._locations(src, name)
+            arrays = {loc: src.array(name, loc) for loc in locations}
+            dims = {loc: src.dims(name, loc) for loc in locations}
+            fits = next(
+                (
+                    why
+                    for loc in locations
+                    if (why := self._fits(ed, loc, dims[loc], tuple(arrays[loc].shape)))
+                ),
+                None,
+            )
+            if fits is not None:
+                if params.on_mismatch == "fail":
+                    raise RuntimeError(f"{ed.id}: field {name} does not fit: {fits}")
+                warnings.append(OpWarning(code="mismatch", message=f"{ed.id}: {name}: {fits}"))
+                continue
+            info = src.field_info(name)
+            for location in locations:
+                ed.write_field(
+                    here,
+                    np.asarray(arrays[location][...]),
+                    location=location,
+                    dims=dims[location],
+                    units=info.units if info else None,
+                    description=info.description if info else None,
+                )
+                changes.append(
+                    Change(
+                        target=ed.target(here, location),
+                        action="add" if what == "add" else "modify",
+                        detail={"from": name},
+                    )
+                )
+            taken.append(here)
+        return SampleOutcome(
+            sample_id=ed.id, changes=changes, warnings=warnings, stats={"fields": taken}
+        )
+
+    @staticmethod
+    def _fits(
+        ed: SampleEditor, location: str, dims: list[str], shape: tuple[int, ...]
+    ) -> str | None:
+        """Why an incoming array does not fit this sample, or ``None``."""
+        group = ed.sample.group
+        if location not in ("point", "cell") or location not in dims:
+            return None
+        got = shape[dims.index(location)]
+        keys = ("points",) if location == "point" else ("faces", "cells")
+        want = next((int(group[k].shape[0]) for k in keys if k in group), None)
+        if want is not None and want != got:
+            return f"it has {got} {location} values, this sample has {want}"
+        return None
+
+    def apply_manifest(
+        self,
+        ref: DatasetRef,
+        manifest: Manifest,
+        params: MergeFieldsParams,
+        outcomes: list[SampleOutcome],
+    ) -> tuple[list[Change], dict[str, Any]]:
+        names = sorted({n for o in outcomes for n in o.stats.get("fields", [])})
+        return [], {
+            "fields": names,
+            "samples": sum(1 for o in outcomes if o.stats.get("fields")),
+            "source": merge_source(Path(params.source)),
+        }
+
+    def summarize(self, pr: Any) -> str:
+        n = sum(1 for ch in pr.changes if ch.action in ("add", "modify"))
+        return f"{self.id}: {n} field(s) taken from {Path(str(pr.params.get('source'))).name}"
 
 
 # -- dataset.summarize -------------------------------------------------------------------------
@@ -957,6 +1250,8 @@ class Summarize(BaseOp):
     )
     changes_manifest = True
     per_sample = False
+    preview_scope = "manifest"
+    preview_prior = False
     Params = SummarizeParams
 
     def plan_manifest(self, ref: DatasetRef, params: SummarizeParams) -> list[Change]:

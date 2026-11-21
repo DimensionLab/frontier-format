@@ -541,6 +541,83 @@ def check_field_bounds(sample: Any, bounds: dict[str, Any]) -> CheckResult:
     return CheckResult("field_bounds", _status_from(worst, BOUNDS_WARN, BOUNDS_FAIL), detail)
 
 
+@dataclass(frozen=True)
+class Thresholds:
+    """The limits of the checks that compare one number with a warn and a fail limit. The
+    defaults are the limits every check used before they could be set."""
+
+    area_warn: float = AREA_WARN
+    area_fail: float = AREA_FAIL
+    force_warn: float = FORCE_WARN
+    force_fail: float = FORCE_FAIL
+    freestream_warn: float = FREESTREAM_WARN
+    freestream_fail: float = FREESTREAM_FAIL
+    bounds_warn: float = BOUNDS_WARN
+    bounds_fail: float = BOUNDS_FAIL
+    z_warn: float = Z_WARN
+    z_fail: float = Z_FAIL
+
+
+#: check -> (the pair of limits in :class:`Thresholds`, what the number is)
+MEASURED: dict[str, tuple[str, str]] = {
+    "area_sum": ("area", "relative difference of the area"),
+    "force_consistency": ("force", "relative error of the integrated drag"),
+    "freestream_consistency": ("freestream", "relative difference of the far-field speed"),
+    "field_bounds": ("bounds", "part of the values outside the declared bounds"),
+}
+
+
+def measured(check: str, detail: Mapping[str, Any]) -> float | None:
+    """The number a check compares with its limits, from the detail it recorded. ``None``
+    when the check has no such number (it was skipped, or it decides another way)."""
+
+    def number(value: Any) -> float | None:
+        plain = isinstance(value, int | float) and not isinstance(value, bool)
+        return float(value) if plain else None
+
+    if check == "area_sum":
+        found = [
+            v
+            for v in (number(detail.get(k)) for k in ("rel_diff_vs_stl", "rel_diff_vs_native"))
+            if v is not None
+        ]
+        return max(found) if found else None
+    if check == "force_consistency":
+        # without the viscous part the check compares the pressure drag another way
+        return number(detail.get("rel_err")) if detail.get("viscous_included") else None
+    if check == "freestream_consistency":
+        return number(detail.get("rel_err"))
+    if check == "field_bounds":
+        found = [
+            v
+            for v in (
+                number(d.get("outside_frac")) for d in detail.values() if isinstance(d, dict)
+            )
+            if v is not None
+        ]
+        return max(found) if found else None
+    return None
+
+
+def limits(check: str, thresholds: Thresholds) -> tuple[float, float] | None:
+    """``(warn, fail)`` of a check in :data:`MEASURED`."""
+    pair = MEASURED.get(check)
+    if pair is None:
+        return None
+    return getattr(thresholds, f"{pair[0]}_warn"), getattr(thresholds, f"{pair[0]}_fail")
+
+
+def restate(check: CheckResult, thresholds: Thresholds) -> None:
+    """Decide the status of a measured check again with other limits. A skipped check and a
+    check without its number keep their status."""
+    pair = limits(check.check, thresholds)
+    if pair is None or check.status == "skip":
+        return
+    value = measured(check.check, check.detail)
+    if value is not None:
+        check.status = _status_from(value, pair[0], pair[1])
+
+
 def _declared_bounds(sample: Any) -> dict[str, Any]:
     try:
         extra = sample.meta.extra or {}
@@ -684,8 +761,14 @@ def run_quality(
     dataset_location: str | Path | None = None,
     session: LocalReadSession | None = None,
     statistics_workspace_bytes: int = 32 << 20,
+    thresholds: Thresholds | None = None,
 ) -> dict[str, Any]:
     """Run every check, write ``quality/report.json`` (+ ``report.html``) and return the report.
+
+    ``thresholds`` replaces the limits of the measured checks (:data:`MEASURED`) and of the
+    outlier scores. The per-sample numbers do not depend on them, so precomputed statistics
+    stay valid: the status of each measured check is decided again here. Limits that differ
+    from the defaults are written to the report (``thresholds``).
 
     ``precomputed`` maps sample ids to the result of :func:`compute_sample_stats` on this
     dataset's current content (for example from a worker pool). Samples it does not cover are
@@ -722,6 +805,11 @@ def run_quality(
             )
         if progress:
             progress(f"checked {sid}", k + 1, len(ids))
+    limits_now = thresholds or Thresholds()
+    if limits_now != Thresholds():
+        for s in stats.values():
+            for c in s.checks:
+                restate(c, limits_now)
 
     # dataset-wide field statistics and outliers
     field_names = sorted({f for s in stats.values() for f in s.fields})
@@ -755,13 +843,13 @@ def run_quality(
             zmax = max((abs(v) for v in zs.values()), default=0.0)
             worst = max(worst, zmax)
             worst_mean = max(worst_mean, abs(zs.get("z_mean", 0.0)))
-            if zmax >= Z_WARN:
+            if zmax >= limits_now.z_warn:
                 flagged[name] = zs
         status: Status = "pass"
-        if worst >= Z_WARN:
+        if worst >= limits_now.z_warn:
             status = "warn"
         if (
-            worst_mean >= Z_FAIL
+            worst_mean >= limits_now.z_fail
             and len(stats) >= MIN_SAMPLES_FOR_FAIL
             and mean_outlier_action == "fail"
         ):
@@ -895,6 +983,10 @@ def run_quality(
         "recommended_normalization": normalisation,
         "samples": sample_rows,
     }
+    if limits_now != Thresholds():
+        from dataclasses import asdict
+
+        report["thresholds"] = asdict(limits_now)
     if transient_summary is not None:
         # inserted before "samples" so the summary is near the top of report.json
         samples_block = report.pop("samples")

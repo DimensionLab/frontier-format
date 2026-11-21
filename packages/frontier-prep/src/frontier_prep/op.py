@@ -67,6 +67,23 @@ class Selection(BaseModel):
         default=None, description="Sample ids to preview; the first `max_samples` when omitted."
     )
     max_samples: int = Field(default=3, ge=1, le=64)
+    choose: Literal["first", "random", "worst"] = Field(
+        default="first",
+        description=(
+            "Which samples when `samples` is empty: the first ones, a seeded random draw, or "
+            "the ones with the worst recorded quality results."
+        ),
+    )
+    seed: int = Field(default=0, ge=0, description="Seed of the random draw.")
+    max_bytes: int = Field(
+        default=2 << 30, ge=1,
+        description="Most bytes of sample files a preview copies; samples beyond it are left out.",
+    )
+    histogram_bins: int = Field(default=24, ge=4, le=128)
+    histogram_values: int = Field(
+        default=200_000, ge=1_000, le=4_000_000,
+        description="Most values of an array a histogram reads (evenly spaced).",
+    )
     max_steps: int = Field(default=8, ge=1, le=512, description="Time steps per sample.")
     percentile_samples: int = Field(
         default=65_536, ge=1, le=1_000_000,
@@ -156,6 +173,36 @@ class Plan(BaseModel):
 # -- preview ---------------------------------------------------------------------------------
 
 
+class Side(BaseModel):
+    """The values of one array as a histogram and a box summary. A vector field is its
+    magnitude."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: ``bins + 1`` edges and ``bins`` counts
+    edges: list[float]
+    counts: list[int]
+    #: lowest value, 5 %, 25 %, 50 %, 75 %, 95 %, highest value
+    box: list[float]
+    n: int
+    n_not_finite: int = 0
+
+
+class Distribution(BaseModel):
+    """Histograms of an array before and after an op. ``shared``: both sides have the same
+    edges, so the bars compare directly; else each side has its own range (the unit or the
+    scale changed)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    of: Literal["value", "magnitude"] = "value"
+    shared: bool = True
+    before: Side | None = None
+    after: Side | None = None
+    #: part of the array the histogram read (1.0 = every value)
+    read_fraction: float = 1.0
+
+
 class FieldDiff(BaseModel):
     """Statistical difference of one array before and after an op."""
 
@@ -184,6 +231,40 @@ class FieldDiff(BaseModel):
     read_before: dict[str, Any] | None = None
     read_after: dict[str, Any] | None = None
     note: str | None = None
+    #: the distribution of the values before and after (:class:`Distribution`)
+    distribution: Distribution | None = None
+
+
+class Measure(BaseModel):
+    """One number a check compares with its limits, for one sample: where the sample lies
+    against the thresholds. ``warn_from`` / ``fail_from`` name the parameter each limit
+    comes from (``thresholds.area_warn``) and the factor on it, so a form can move the
+    limit while the parameter is changed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    check: str
+    target: str
+    #: what the number is (``relative error``), for the axis
+    quantity: str = ""
+    value: float
+    warn: float | None = None
+    fail: float | None = None
+    status: Literal["pass", "warn", "fail", "skip"] = "pass"
+    warn_from: dict[str, Any] | None = None
+    fail_from: dict[str, Any] | None = None
+
+
+class PriorStep(BaseModel):
+    """A step of the recipe that was applied to the temporary copy before the previewed one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    index: int
+    op: str
+    #: ``applied``, ``skipped`` (it changes no data) or ``failed``
+    status: Literal["applied", "skipped", "failed"]
+    detail: str = ""
 
 
 class Render(BaseModel):
@@ -230,6 +311,19 @@ class Preview(BaseModel):
     assertions: list[Assertion] = Field(default_factory=list)
     #: what the op warned about on the previewed samples (a sample it skipped, and why)
     warnings: list[OpWarning] = Field(default_factory=list)
+    #: where each sample lies against the limits of the checks that have limits
+    measures: list[Measure] = Field(default_factory=list)
+    #: the recipe steps applied to the temporary copy before this op, in order
+    prior_steps: list[PriorStep] = Field(default_factory=list)
+    #: how the samples were chosen: ``{"choose", "seed", "requested", "note"}``
+    selection: dict[str, Any] = Field(default_factory=dict)
+    #: the limits the preview ran under and what it used:
+    #: ``{"max_samples", "max_bytes", "time_budget_s", "bytes"}``
+    bounds: dict[str, Any] = Field(default_factory=dict)
+    #: why the op has no preview on data; the plan is still filled
+    unavailable: str | None = None
+    #: what the dataset-level part of the op changed in the copy (splits, removed samples)
+    manifest_changes: list[Change] = Field(default_factory=list)
 
 
 # -- result ----------------------------------------------------------------------------------
@@ -415,6 +509,11 @@ def params_schema(model: type[BaseModel]) -> dict[str, Any]:
         except Exception:  # noqa: BLE001 - a default the schema cannot show is left out
             continue
     schema["x-order"] = order
+    # a nested model is a group of controls: its parameters need their order too (pydantic
+    # writes the properties in the declared order)
+    for nested in schema.get("$defs", {}).values():
+        if isinstance(nested, dict) and isinstance(nested.get("properties"), dict):
+            nested["x-order"] = list(nested["properties"])
     return schema
 
 

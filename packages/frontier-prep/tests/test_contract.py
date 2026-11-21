@@ -35,6 +35,7 @@ EXPECTED_OPS = {
         "mesh.decimate mesh.resample mesh.part_ids time.subsample time.trim time.align "
         "time.drop_duplicate_frames time.window_average time.continuity_check dataset.dedup "
         "dataset.split dataset.coverage dataset.balance dataset.select dataset.merge "
+        "dataset.merge_fields "
         "dataset.summarize quality.check quality.gate"
     ).split()
 }
@@ -134,6 +135,10 @@ def test_params_schema_names_the_order_and_the_factory_defaults() -> None:
     # a nested model: its default is the dumped model
     check = op_info(get_op("prep.quality.check")).params_schema
     assert check["properties"]["reader"]["default"]["tensorstore_threads"] == 8
+    # and its parameters have their declared order
+    limits = check["$defs"]["QualityThresholds"]
+    assert limits["x-order"][:4] == ["area_warn", "area_fail", "force_warn", "force_fail"]
+    assert sorted(limits["x-order"]) == sorted(limits["properties"])
     for info in REGISTRY.infos():
         s = info.params_schema
         assert sorted(s["x-order"]) == sorted(s.get("properties", {})), info.id

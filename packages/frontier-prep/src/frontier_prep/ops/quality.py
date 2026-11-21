@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from arrayroute.ordered import update_digest
 from arrayroute.settings import ReadSettings
@@ -20,7 +20,7 @@ from frontier_data.arrays import Sample
 from frontier_data.dataset import Dataset, Manifest
 from frontier_prep.base import BaseOp, DatasetRef, SampleOutcome
 from frontier_prep.io import SampleEditor
-from frontier_prep.op import Assertion, Change, Params, Result, register
+from frontier_prep.op import Assertion, Change, Measure, Params, Result, register
 
 #: closure checks: physics-level consistency, the detectors that found nearly every real defect
 CLOSURE_CHECKS = (
@@ -67,7 +67,59 @@ def _series_points(ds: Dataset) -> int:
     return int(cached)
 
 
+class QualityThresholds(BaseModel):
+    """The limits of the checks that compare one number with a warn and a fail limit. A
+    result at or above the warn limit warns; at or above the fail limit it fails."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    area_warn: float = Field(
+        default=0.02, ge=0, le=1,
+        description="area_sum: relative difference of the surface area from its reference.",
+    )
+    area_fail: float = Field(default=0.10, ge=0, le=1, description="area_sum: fails from here.")
+    force_warn: float = Field(
+        default=0.02, ge=0, le=1,
+        description="force_consistency: relative error of the integrated drag coefficient.",
+    )
+    force_fail: float = Field(
+        default=0.05, ge=0, le=1, description="force_consistency: fails from here."
+    )
+    freestream_warn: float = Field(
+        default=0.05, ge=0, le=1,
+        description="freestream_consistency: relative difference of the far-field speed.",
+    )
+    freestream_fail: float = Field(
+        default=0.25, ge=0, le=1, description="freestream_consistency: fails from here."
+    )
+    bounds_warn: float = Field(
+        default=1e-4, ge=0, le=1,
+        description="field_bounds: part of the values outside the declared bounds.",
+    )
+    bounds_fail: float = Field(
+        default=1e-3, ge=0, le=1, description="field_bounds: fails from here."
+    )
+    z_warn: float = Field(
+        default=3.5, ge=0, le=20,
+        description="field_outliers: robust z-score of a field's mean, lowest or highest value.",
+    )
+    z_fail: float = Field(
+        default=6.0, ge=0, le=20,
+        description=(
+            "field_outliers: robust z-score of a field's mean; it fails only in a dataset of "
+            "30 samples or more."
+        ),
+    )
+
+
 class CheckParams(Params):
+    thresholds: QualityThresholds = Field(
+        default_factory=QualityThresholds,
+        description=(
+            "Limits of the checks that compare one number with a warn and a fail limit. The "
+            "values used are recorded with the version."
+        ),
+    )
     statistics_workspace_mib: int = Field(
         default=32, ge=4, strict=True,
         description="Exact-statistics scratch per worker in MiB, additional to read buffers.",
@@ -106,7 +158,7 @@ class CheckParams(Params):
 @register
 class QualityCheck(BaseOp):
     id = "prep.quality.check"
-    version = "1.5.0"
+    version = "1.6.0"
     category = "quality"
     summary = (
         "Run every frontier-data quality check (closure checks first) and record each result as an "
@@ -118,6 +170,8 @@ class QualityCheck(BaseOp):
     produces_assertions = True
     per_sample = True
     changes_manifest = True
+    # a report and assertions: nothing a later step reads
+    preview_prior = False
     # the report carries timings and a timestamp: assertions are bitwise, the file is not
     determinism = "tolerance"
     tolerance: ClassVar[dict[str, float] | None] = {"report_timing_fields": 0.0}
@@ -196,6 +250,7 @@ class QualityCheck(BaseOp):
                 write_html=params.html,
                 precomputed=precomputed,
                 mean_outlier_action=params.mean_outlier_action,
+                thresholds=_thresholds(params),
                 dataset_location=".",
                 session=params.reader.session(params.read_buffer_mib << 20),
                 statistics_workspace_bytes=params.statistics_workspace_mib << 20,
@@ -209,6 +264,7 @@ class QualityCheck(BaseOp):
                     write_html=False,
                     precomputed=precomputed,
                     mean_outlier_action=params.mean_outlier_action,
+                    thresholds=_thresholds(params),
                     dataset_location=".",
                     session=params.reader.session(params.read_buffer_mib << 20),
                     statistics_workspace_bytes=params.statistics_workspace_mib << 20,
@@ -264,6 +320,55 @@ class QualityCheck(BaseOp):
         stats: dict[str, Any],
     ) -> list[Assertion]:
         return [Assertion.model_validate(a) for a in stats.get("assertions", [])]
+
+    def measures(self, params: CheckParams, assertions: list[Assertion]) -> list[Measure]:
+        from frontier_data.quality import MEASURED, limits, measured
+
+        th = _thresholds(params)
+        out: list[Measure] = []
+        for a in assertions:
+            if a.status == "skip":
+                continue
+            if a.check == "field_outliers":
+                z = a.detail.get("max_abs_z")
+                if isinstance(z, int | float):
+                    out.append(
+                        Measure(
+                            check=a.check,
+                            target=a.target,
+                            quantity="largest robust z-score of a field",
+                            value=float(z),
+                            warn=th.z_warn,
+                            status="warn" if z >= th.z_warn else "pass",
+                            warn_from={"param": "thresholds.z_warn", "factor": 1.0},
+                        )
+                    )
+                continue
+            pair = MEASURED.get(a.check)
+            value = measured(a.check, a.detail)
+            found = limits(a.check, th)
+            if pair is None or value is None or found is None:
+                continue
+            out.append(
+                Measure(
+                    check=a.check,
+                    target=a.target,
+                    quantity=pair[1],
+                    value=value,
+                    warn=found[0],
+                    fail=found[1],
+                    status=a.status,
+                    warn_from={"param": f"thresholds.{pair[0]}_warn", "factor": 1.0},
+                    fail_from={"param": f"thresholds.{pair[0]}_fail", "factor": 1.0},
+                )
+            )
+        return out
+
+
+def _thresholds(params: CheckParams) -> Any:
+    from frontier_data.quality import Thresholds
+
+    return Thresholds(**params.thresholds.model_dump())
 
 
 def _status(s: Any) -> Literal["pass", "warn", "fail", "skip"]:
@@ -335,6 +440,10 @@ class QualityGate(BaseOp):
     per_sample = False
     read_only = True
     changes_manifest = True
+    preview_unavailable = (
+        "The gate reads the check results that a run records on a version. A preview "
+        "records nothing, so there is nothing for the gate to read. Plan shows what it needs."
+    )
     Params = GateParams
 
     def plan_manifest(self, ref: DatasetRef, params: GateParams) -> list[Change]:

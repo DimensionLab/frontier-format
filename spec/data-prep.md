@@ -88,6 +88,25 @@ bitwise counts, source shapes, exact selections, units and the algorithm identif
 `truncated` marks an interrupted or failed preview, with its reason in `notes`. The comparison
 deadline is cooperative; operation execution and rendering have separate resource costs.
 
+Additions that keep contract 2.0 (every new field has a default):
+
+- `Selection` also has `choose` (`first`, `random` or `worst`, used when `samples` is empty),
+  `seed`, `max_bytes` (2 GiB of sample files; samples beyond it are left out and named in
+  `notes`), `histogram_bins` (24) and `histogram_values` (200 000).
+- `preview(dataset, params, sample=…, before=[(op, params), …])` applies the steps in
+  `before` to the temporary copy first. `Preview.prior_steps` lists each of them as
+  `applied`, `skipped` (it changes no data a later step reads) or `failed` with the reason.
+- `FieldDiff.distribution` = `{of: "value"|"magnitude", shared, before, after,
+read_fraction}`; a side is `{edges[], counts[], box[7], n, n_not_finite}`. With `shared`
+  both sides have the same edges; else each has its own range (the unit changed).
+- `Preview.measures[]` = `{check, target, quantity, value, warn, fail, status, warn_from,
+fail_from}`: the number a check compares with its limits for one sample, and the
+  parameter (with a factor) each limit comes from.
+- `Preview.selection` says how the samples were chosen, `Preview.bounds` the limits the
+  preview ran under and the bytes it copied, `Preview.manifest_changes` what the
+  dataset-level part of the op changed in the copy, and `Preview.unavailable` why an op has
+  no preview on data (`prep.dataset.merge`, `prep.quality.gate`).
+
 `Result` = `{contract, op, op_version, params, dataset, input_version, output_version,
 changes[], assertions[Assertion], warnings[], determinism, tolerance, content_hashes{target:
 sha256}, timing{started_at, elapsed_s, plan_s, apply_s, commit_s, workers, bytes_read,
@@ -341,7 +360,8 @@ untagged and the CLI says which version holds the tag and how to re-run the gate
 | `prep.dataset.coverage`           | `stats.coverage`             | bins, NN gaps, maximin suggestions                      | `parameter_coverage`                     |
 | `prep.dataset.balance`            | `stats.weights`              | regime weights                                          |                                          |
 | `prep.dataset.select`             | manifest (+ sample removal)  | ids / predicates / recorded quality                     |                                          |
-| `prep.dataset.merge`              | manifest, sample dirs        | schema reconciliation                                   |                                          |
+| `prep.dataset.merge`              | manifest, sample dirs        | schema reconciliation; a rule for ids both have         |                                          |
+| `prep.dataset.merge_fields`       | fields of the samples        | fields of the same samples of another dataset, by rule  |                                          |
 | `prep.dataset.summarize`          | `stats.summary`, `CARD.md`   |                                                         |                                          |
 | `prep.quality.check`              | `quality/report.*`           | every frontier-data check + frame hashes                | all checks, `initial_frame_duplicates`   |
 | `prep.quality.gate`               | `stats.gate`, tag            | closure checks required                                 | `train_ready`                            |

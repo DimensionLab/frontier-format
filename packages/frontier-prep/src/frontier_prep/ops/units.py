@@ -471,6 +471,29 @@ class DeriveScalars(BaseOp):
     tolerance: ClassVar[dict[str, float] | None] = {"integral_rel": 1e-6}
     Params = DeriveParams
 
+    def measures(self, params: DeriveParams, assertions: list[Assertion]) -> list[Any]:
+        from frontier_prep.op import Measure
+
+        out = []
+        for a in assertions:
+            rel = a.detail.get("rel_err")
+            if a.check != "force_closure" or not isinstance(rel, int | float):
+                continue
+            out.append(
+                Measure(
+                    check=a.check,
+                    target=a.target,
+                    quantity="relative difference from the reported value",
+                    value=float(rel),
+                    warn=params.tolerance,
+                    fail=2.5 * params.tolerance,
+                    status=a.status,
+                    warn_from={"param": "tolerance", "factor": 1.0},
+                    fail_from={"param": "tolerance", "factor": 2.5},
+                )
+            )
+        return out
+
     def plan_samples(self, ref: DatasetRef, params: DeriveParams) -> list[str]:
         return [e.id for e in ref.manifest.samples if e.sample_kind == "surface"]
 
