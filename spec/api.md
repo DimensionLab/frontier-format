@@ -21,6 +21,7 @@ GET    /api/v1/runs/{id}                      -> Run
 PATCH  /api/v1/runs/{id} {state,...}          -> Run
 POST   /api/v1/runs/{id}/metrics  [Metric]    -> 204   (batch; Metric = {step,timestamp,values:{key:number}})
 GET    /api/v1/runs/{id}/metrics?keys=a,b&since_step=&until_step=&until_time=&downsample=  -> {key:[[step,value],...]}
+GET    /api/v1/runs/{id}/metrics?keys=a,b&axis=elapsed&downsample=  -> {key:[[seconds_since_run_creation,value],...]}
 GET    /api/v1/runs/{id}/events (SSE)         -> metric batches and run updates as they arrive
 POST   /api/v1/runs/{id}/artifacts (multipart)-> {name,size,url}; GET .../artifacts, GET .../artifacts/{name}
 GET    /api/v1/runs/{id}/predictions          -> [{sample_id, kind, n_steps, url}]; .../predictions/{sid}/{kind,times,surface,mesh,grid,field,field-stats}
