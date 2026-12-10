@@ -200,6 +200,21 @@ def require_compatible(ep: Any) -> None:
         family = ENTRY_POINT_APIS.get(ep.group, "")
         if plugin_id in disabled.get("plugins", []) or ep.name in disabled.get(family, []):
             raise IncompatiblePluginError(f"{ep.name}: plugin is disabled")
+    _require_capability(ep)
+
+
+def _require_capability(ep: Any) -> None:
+    """A plugin whose manifest names a `capability` loads only when the organization's plan
+    includes it (``FRONTIER_ENTITLEMENTS``; unrestricted without it)."""
+    from frontier_plugins.entitlements import allows
+
+    dist = getattr(ep, "dist", None)
+    doc = manifest_for_distribution(dist) if dist else None
+    capability = (doc or {}).get("capability")
+    if isinstance(capability, str) and capability and not allows(capability):
+        raise IncompatiblePluginError(
+            f"{ep.name}: your organization's plan does not include {capability}"
+        )
 
 
 def load_entry_point(ep: Any) -> Any:
