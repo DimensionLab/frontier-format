@@ -73,6 +73,10 @@ PATCH  /api/v1/settings[?confirm=key,...] {key: value|null}
                                                  or {status:"would_not_start"}
 POST   /api/v1/settings/startup/discard       -> the same body + discarded:[key]   (start-up settings back to what the server runs with)
 GET    /api/v1/settings/schema, /api/v1/settings/audit
+GET    /api/v1/billing                        -> {provider,plan,status,current_period_end,cancel_at_period_end,has_customer}   (server built with `billing`, billing.provider = "stripe"; else 404)
+POST   /api/v1/billing/checkout {plan}        -> {url}   409 subscribed already or operator plan; 503 billing_unavailable
+POST   /api/v1/billing/portal                 -> {url}   404 no customer yet
+POST   /api/v1/billing/stripe/webhook         -> 200 | 400 bad signature | 500 retry   (public; Stripe-Signature)
 GET    /api/v1/server                         -> {boot_id,started_at,pid,version,restart:{how,command,unit,allowed,reason},pending_restart,jobs,scheduled}
 POST   /api/v1/server/restart {when?: now|idle} -> 202 {restarting|scheduled,boot_id,jobs}; 409 {status:"manual",command}; 403 blocked_by_policy
 DELETE /api/v1/server/restart                 -> {cancelled}   (a restart scheduled for when the built-in worker is idle)
