@@ -73,6 +73,7 @@ PATCH  /api/v1/settings[?confirm=key,...] {key: value|null}
                                                  or {status:"would_not_start"}
 POST   /api/v1/settings/startup/discard       -> the same body + discarded:[key]   (start-up settings back to what the server runs with)
 GET    /api/v1/settings/schema, /api/v1/settings/audit
+GET    /api/v1/licence                        -> {mode,source:env|database|none,status:valid|grace|invalid,reason,id,licensee,plan,expires_at,grace_until,days_left,seats:{licensed,used}}   (settings.read; never the licence text)
 GET    /api/v1/billing                        -> {provider,plan,status,current_period_end,cancel_at_period_end,has_customer}   (server built with `billing`, billing.provider = "stripe"; else 404)
 POST   /api/v1/billing/checkout {plan}        -> {url}   409 subscribed already or operator plan; 503 billing_unavailable
 POST   /api/v1/billing/portal                 -> {url}   404 no customer yet
