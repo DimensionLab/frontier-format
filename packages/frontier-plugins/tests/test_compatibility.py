@@ -93,3 +93,15 @@ def test_disabled_extensions_never_activate(tmp_path, monkeypatch, family, group
     with pytest.raises(IncompatiblePluginError, match="disabled"):
         load_entry_point(ep)
     ep.load.assert_not_called()
+
+
+def test_learned_solver_families_are_versioned_and_named():
+    from frontier_plugins import API_VERSIONS, ENTRY_POINT_APIS, FAMILY_KINDS
+
+    assert ENTRY_POINT_APIS["frontier.solvers"] == "solvers"
+    assert ENTRY_POINT_APIS["frontier.problems"] == "problems"
+    assert API_VERSIONS["solvers"] == API_VERSIONS["problems"] == "1.0.0"
+    # every family has a plugin kind, so discovery never guesses
+    assert set(ENTRY_POINT_APIS.values()) <= set(FAMILY_KINDS)
+    assert check_api({"solvers": ">=1,<2"}, family="solvers").compatible
+    assert not check_api({"solvers": ">=1,<2"}, family="problems").compatible

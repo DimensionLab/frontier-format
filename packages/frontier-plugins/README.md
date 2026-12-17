@@ -46,6 +46,8 @@ expanding dependency ranges; private imports do not become stable public interfa
 | `profilers`     | `frontier.profilers`       |
 | `views`         | `frontier.views`           |
 | `data_adapters` | `frontier.data_adapters`   |
+| `solvers`       | `frontier.solvers`         |
+| `problems`      | `frontier.problems`        |
 
 These interfaces currently expose API `1.0.0`. Declare every interface the plugin
 requires or provides under `[api]`, using PEP 440 version ranges. Unknown required
@@ -56,6 +58,64 @@ The `profilers` v1 interface exposes a `TraceSession(Path)` class with `info`,
 `events`, `event`, `summary`, `compare` and `close` methods. It is an analysis
 interface, not a native canvas node or capture-control contract. Optional packages
 must be loaded through the compatibility helper and retained outside hot loops.
+
+## Creating an extension
+
+`frontier plugins new` writes a package that builds into a wheel, is found by
+`python -m frontier_plugins`, and has a passing test:
+
+```
+frontier plugins new acme-solver --lang python --kind solvers   # uv_build
+frontier plugins new acme-chain  --lang rust   --kind problems  # maturin + PyO3
+frontier plugins new acme-fast   --lang cpp    --kind solvers   # scikit-build-core + nanobind
+```
+
+Each scaffold has `pyproject.toml` with the entry points, `plugin.toml` in the import
+package, a README and tests. The Rust and C++ scaffolds put the numerical core in a native
+module (`<package>._native`) and keep the entry-point objects in Python, so the extension
+contract stays the same whatever the core is written in. The tests that need the Frontier
+SDK with PyTorch skip themselves when it is not installed; the core and the discovery
+tests always run.
+
+## Learned solvers and physics problems
+
+Requires `frontier-plugins>=1.6,<2`. `frontier.solvers` entry points name a learned-solver
+class (a `frontier.solvers.Solver`); `frontier.problems` entry points name a problem
+factory `factory(params, generator, device) -> Problem`, or a mapping of such factories
+whose keys become `<entry-point>/<key>`. Declare the interface you implement:
+
+```toml
+# plugin.toml
+kind = "solver"            # or "problem"
+
+[api]
+solvers = ">=1,<2"         # problems = ">=1,<2" for a problem package
+```
+
+Both groups expose API `1.0.0`. The interfaces themselves are documented in the
+`frontier.solvers` module of the Frontier SDK.
+
+## Installing from a repository and community extensions
+
+An extension does not have to be on a package index. A runtime installs it from its
+repository link:
+
+```
+frontier plugins install https://github.com/<owner>/<repo>
+frontier plugins install https://github.com/<owner>/<repo>@v1.2#subdirectory=python
+```
+
+or the same link under Extensions → Community extensions in the app. The link is
+installed as `git+https://...`; links over other schemes or carrying a user name or token
+are refused. The organisation policy decides whether repository links are allowed
+(`git` in `policy.plugin_sources`) and from which hosts (`policy.plugin_git_hosts`,
+`github.com` by default). The commit that was built is reported by the install and kept
+in the distribution's `direct_url.json`; the Extensions page shows it.
+
+To list an extension in the Community extensions section of every Frontier runtime, add
+an entry to `packages/frontier-connectors/community/extensions.toml` by pull request.
+Listing is not review: community extensions run with the privileges of the runtime that
+installs them.
 
 ## Model registration modules
 
