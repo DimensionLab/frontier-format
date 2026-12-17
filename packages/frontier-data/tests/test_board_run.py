@@ -775,3 +775,97 @@ def test_a_training_step_runs_a_model_file_only_when_this_machine_allows_it(
     assert not ok and not started and "is not on this machine" in line()
     monkeypatch.undo()
     config.reset()
+
+
+def test_a_solver_training_runs_without_a_dataset_and_starts_from_the_solver_wired_in(
+    tmp_path: Path, monkeypatch: Any, capfd: Any
+) -> None:
+    from frontier_data import board_run
+
+    started: list[list[str]] = []
+
+    def child(self: Any, step: str, argv: list[str], env: Any = None) -> tuple[int, str]:
+        started.append(argv[2:])
+        out = tmp_path / "work" / step
+        board_run.emit(
+            "step.output",
+            step,
+            data={"output": {"port": "model", "kind": "run", "id": f"r-{step}", "name": str(out)}},
+        )
+        self.outputs[step] = [{"port": "model", "kind": "run", "id": f"r-{step}", "name": str(out)}]
+        return 0, ""
+
+    monkeypatch.setattr(board_run.BoardRun, "_child", child)
+    doc = {
+        "nodes": [
+            {
+                "id": "general",
+                "kind": "solver_training",
+                "params": {"scenarios": ["beam_sag", "cable_hang"], "steps": 400, "iterations": 8},
+                "inputs": [],
+            },
+            {
+                "id": "domain",
+                "kind": "solver_training",
+                "params": {"config": "my_solver.yaml", "overrides": "train.lr=0.0001"},
+                "inputs": ["general"],
+            },
+        ],
+        "edges": [{"from": "general", "from_port": "model", "to": "domain", "to_port": "base"}],
+        "run": {
+            "id": "prun_1",
+            "board": "Solver board",
+            "work_dir": str(tmp_path / "work"),
+            "steps": {
+                "general": {"action": "run", "outputs": []},
+                "domain": {"action": "run", "outputs": []},
+            },
+        },
+    }
+    assert run_board(doc, workers=1)
+    general, domain = started
+    assert general[:3] == ["frontier_train", "learned-solver", "train"]
+    assert "--data" not in general
+    assert general[general.index("--config") + 1] == "learned_solver_deformables"
+    assert general[general.index("--scenarios") + 1] == "beam_sag,cable_hang"
+    assert general[general.index("--steps") + 1] == "400"
+    assert general[general.index("--iterations") + 1] == "8"
+    assert f"train.out_dir={json.dumps(str(tmp_path / 'work' / 'general'))}" in general
+    assert "--init-from" not in general
+    assert domain[domain.index("--config") + 1] == "my_solver.yaml"
+    assert domain[domain.index("--init-from") + 1] == str(tmp_path / "work" / "general")
+    assert "train.lr=0.0001" in domain and "--scenarios" not in domain
+    events = _events(capfd.readouterr().out)
+    assert _states(events, "domain")[-1] == "succeeded"
+
+
+def test_a_solver_training_whose_base_did_not_run_here_says_so(
+    tmp_path: Path, monkeypatch: Any, capfd: Any
+) -> None:
+    from frontier_data import board_run
+
+    started: list[list[str]] = []
+    monkeypatch.setattr(
+        board_run.BoardRun,
+        "_child",
+        lambda self, step, argv, env=None: (started.append(argv), (0, ""))[1],
+    )
+    doc = {
+        "nodes": [
+            {"id": "general", "kind": "solver_training", "params": {}, "inputs": []},
+            {"id": "domain", "kind": "solver_training", "params": {}, "inputs": ["general"]},
+        ],
+        "edges": [],
+        "run": {
+            "id": "prun_2",
+            "work_dir": str(tmp_path / "work"),
+            "steps": {
+                "general": {"action": "cached", "outputs": []},
+                "domain": {"action": "run", "outputs": []},
+            },
+        },
+    }
+    assert not run_board(doc, workers=1)
+    assert not started
+    failed = [e for e in _events(capfd.readouterr().out) if e.get("to") == "failed"]
+    assert "no checkpoint on this machine" in failed[0]["data"]["error"]["line"]

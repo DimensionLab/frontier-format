@@ -13,6 +13,10 @@ Steps of the kinds in :data:`frontier_data.pipeline.REGISTRY` run in-process thr
 and ``report`` steps run ``python -m frontier_train train`` / ``finetune`` / ``infer`` and
 ``python -m frontier_eval`` as child processes, whose own event lines pass through.
 
+A ``solver_training`` step trains a learned iterative solver (``frontier_train learned-solver
+train``) on the energy of its scenarios; it reads no dataset. A solver step wired in front of
+it is the checkpoint it starts from.
+
 A ``training_run`` step with a base model (``base_source`` ``hub``, ``package`` or ``run``
 with ``base_ref``; the server resolves a package or a run to ``base_dir``) fine-tunes from it.
 
@@ -49,6 +53,7 @@ STEP_KINDS = (
     "recipe",
     "merge",
     "training_run",
+    "solver_training",
     "inference",
     "evaluate",
     "report",
@@ -59,6 +64,8 @@ STEP_KINDS = (
 # The boundaries of a served board (`service.in`, `service.out`): a board run passes
 # through them without doing anything; the service runtime is what consumes them.
 BOUNDARY_KINDS = ("service.in", "service.out")
+# The config a `solver_training` step trains when it names none.
+SOLVER_CONFIG = "learned_solver_deformables"
 LOGGER = "frontier_data.board_run"
 
 
@@ -875,44 +882,8 @@ class BoardRun:
         code, last = self._child(step, [sys.executable, "-m", *argv], model_files_env or None)
         why = self._reason(step, last)
         if code == 0:
-            target = self.info.get("execution_target") or p.get("execution_target")
-            if target and target != "local":
-                directory = self._work(step)
-                config_file = directory / "config.json"
-                config = json.loads(config_file.read_text()) if config_file.exists() else {}
-                run_id = self._hold(step, ["training", "remote"], config)
-                if not run_id:
-                    self.failed(
-                        step,
-                        "Training finished, but its run could not be registered. "
-                        "Files are retained in the job output directory.",
-                    )
-                    return
-                from frontier._server import ServerClient
-
-                files = [
-                    (path, str(path.relative_to(directory)))
-                    for path in directory.rglob("*")
-                    if path.is_file()
-                ]
-                uploaded = _upload(ServerClient(str(os.environ["FRONTIER_SERVER"])), run_id, files)
-                if len(uploaded) != len(files):
-                    self.failed(
-                        step,
-                        "Training finished, but artifact synchronization failed. "
-                        "Local result files are retained.",
-                    )
-                    return
-                output = {
-                    "port": "model",
-                    "kind": "run",
-                    "id": run_id,
-                    "name": str(directory.resolve()),
-                }
-                emit("step.output", step, data={"output": output})
-                self.outputs[step] = [output]
-                self._finish(run_id, {"execution_target": target})
-            self.succeeded(step)
+            if self._publish_remote(step, ["training", "remote"]):
+                self.succeeded(step)
         elif "train-ready" in why or "not versioned" in why:
             # the gate refused the dataset: say what to do about it on the node
             self.failed(
@@ -922,6 +893,97 @@ class BoardRun:
             )
         else:
             self.failed(step, why or f"Training ended with exit code {code}")
+
+    def _publish_remote(self, step: str, tags: list[str]) -> bool:
+        """After a training step ran on another machine: register its run here, upload the
+        files it wrote and bind the run to the step. True when the step can succeed (also
+        when it ran on this machine: its own run is bound already)."""
+        target = self.info.get("execution_target") or self.by_id[step]["params"].get(
+            "execution_target"
+        )
+        if not target or target == "local":
+            return True
+        directory = self._work(step)
+        config_file = directory / "config.json"
+        config = json.loads(config_file.read_text()) if config_file.exists() else {}
+        run_id = self._hold(step, tags, config)
+        if not run_id:
+            self.failed(
+                step,
+                "Training finished, but its run could not be registered. "
+                "Files are retained in the job output directory.",
+            )
+            return False
+        from frontier._server import ServerClient
+
+        files = [
+            (path, str(path.relative_to(directory)))
+            for path in directory.rglob("*")
+            if path.is_file()
+        ]
+        uploaded = _upload(ServerClient(str(os.environ["FRONTIER_SERVER"])), run_id, files)
+        if len(uploaded) != len(files):
+            self.failed(
+                step,
+                "Training finished, but artifact synchronization failed. "
+                "Local result files are retained.",
+            )
+            return False
+        output = {
+            "port": "model",
+            "kind": "run",
+            "id": run_id,
+            "name": str(directory.resolve()),
+        }
+        emit("step.output", step, data={"output": output})
+        self.outputs[step] = [output]
+        self._finish(run_id, {"execution_target": target})
+        return True
+
+    def run_solver_training(self, node: dict[str, Any]) -> None:
+        """A learned solver trained on the energy of its scenarios: no dataset is read. A
+        solver step wired in front of it is the checkpoint it starts from."""
+        step, p = node["id"], node["params"]
+        argv = ["frontier_train", "learned-solver", "train"]
+        argv += ["--config", str(p.get("config") or SOLVER_CONFIG)]
+        scenarios = p.get("scenarios")
+        if isinstance(scenarios, str):
+            scenarios = [s for s in re.split(r"[,\n]+", scenarios) if s.strip()]
+        if scenarios:
+            argv += ["--scenarios", ",".join(str(s).strip() for s in scenarios)]
+        for key, flag in (
+            ("steps", "--steps"),
+            ("iterations", "--iterations"),
+            ("max_minutes", "--max-minutes"),
+        ):
+            if p.get(key):
+                argv += [flag, str(int(p[key]))]
+        if node.get("inputs"):
+            base = next((o for o in self._input_outputs(node) if o.get("kind") == "run"), None)
+            if base is None or not base.get("name"):
+                self.failed(
+                    step,
+                    "The solver wired in to start from has no checkpoint on this machine. "
+                    "Run it first, or remove the wire to train from scratch.",
+                )
+                return
+            argv += ["--init-from", str(base["name"])]
+        sets: dict[str, Any] = {
+            "train.out_dir": str(self._work(step)),
+            "logging.run_name": f"{_slug(str(self.info.get('board') or 'board'))}-{step}",
+        }
+        if self.info.get("project"):
+            sets["logging.project"] = self.info["project"]
+        for item in re.split(r"[,\n]+", str(p.get("overrides") or "")):
+            if "=" in item:
+                argv += ["--set", item.strip()]
+        for key, value in sets.items():
+            argv += ["--set", f"{key}={json.dumps(value)}"]
+        code, last = self._child(step, [sys.executable, "-m", *argv])
+        if code != 0:
+            self.failed(step, self._reason(step, last) or f"Training ended with exit code {code}")
+        elif self._publish_remote(step, ["training", "learned_solver", "remote"]):
+            self.succeeded(step)
 
     # -- runs on the server that hold what a step made -----------------------------------------
     def _hold(self, step: str, tags: list[str], config: dict[str, Any]) -> str:
@@ -1530,6 +1592,7 @@ class BoardRun:
             "recipe": self.run_recipe,
             "merge": self.run_merge,
             "training_run": self.run_training,
+            "solver_training": self.run_solver_training,
             "inference": self.run_inference,
             "evaluate": self.run_evaluate,
             "report": self.run_report,
