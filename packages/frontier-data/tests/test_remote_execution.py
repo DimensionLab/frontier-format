@@ -275,3 +275,46 @@ def test_hard_links_of_a_versioned_dataset_travel_as_regular_files(tmp_path):
     assert (
         tmp_path / "restored" / ".frontier" / "v1" / "manifest.json"
     ).read_text() == '{"name": "d"}'
+
+
+def test_the_remote_log_is_printed_as_it_is_written(capsys):
+    from frontier_data.remote import Dedicated
+
+    pages = [
+        {
+            "lines": [{"text": "epoch 1"}, {"text": "epoch 2 (partial"}],
+            "offset": 0,
+            "running": True,
+        },
+        {
+            "lines": [
+                {"text": "epoch 2", "more": ["  detail"]},
+                {"text": '{"protocol": 1, "digest": "x"}'},
+            ],
+            "offset": 1,
+            "running": False,
+        },
+    ]
+    asked = []
+
+    class Http:
+        def request(self, method, path, **kwargs):
+            asked.append(kwargs["params"]["offset"])
+            page = pages.pop(0)
+
+            class Response:
+                def raise_for_status(self):
+                    pass
+
+                def json(self):
+                    return page
+
+            return Response()
+
+    transport = Dedicated(Http())
+    transport.stream("job-1")
+    transport.stream("job-1")
+    # the record still being written is held back; the result line is not output
+    assert asked == [0, 1]
+    assert capsys.readouterr().out.splitlines() == ["epoch 1", "epoch 2", "  detail"]
+    assert transport.streamed

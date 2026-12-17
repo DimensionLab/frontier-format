@@ -399,6 +399,9 @@ class Dedicated:
     def __init__(self, http: Any) -> None:
         self.http = http
         self.step = ""
+        #: the next log record of the remote job to print, and whether any was printed
+        self.log_offset = 0
+        self.streamed = False
 
     def call(self, method: str, path: str, **kwargs: Any) -> Any:
         response = self.http.request(method, "/api/v1" + path, **kwargs)
@@ -456,6 +459,24 @@ class Dedicated:
 
     def cancel(self, job: str) -> None:
         self.call("POST", f"/jobs/{job}/cancel")
+
+    def stream(self, job: str) -> None:
+        """Print the records of the remote job's log written since the last call. While
+        the job runs, its last record is held back: lines may still continue it."""
+        page = self.call(
+            "GET",
+            f"/jobs/{job}/log",
+            params={"format": "json", "raw": "1", "offset": self.log_offset, "limit": 500},
+        )
+        rows = page.get("lines") or []
+        if page.get("running") and rows:
+            rows = rows[:-1]
+        for row in rows:
+            for line in [row.get("text", ""), *row.get("more", [])]:
+                if not line.startswith('{"protocol"'):
+                    print(line, flush=True)
+            self.streamed = True
+        self.log_offset = int(page.get("offset", self.log_offset)) + len(rows)
 
     def download(self, digest: str, path: Path) -> None:
         with self.http.stream("GET", f"/api/v1/compute/transfers/{digest}/content") as response:
@@ -639,6 +660,11 @@ def client(request: dict[str, Any]) -> int:
                 if status.get("state") != last_state:
                     last_state = status.get("state", "")
                     progress(request["step"], f"Remote job: {last_state or 'synchronizing'}")
+                stream = getattr(transport, "stream", None)
+                if stream is not None:
+                    # a log that cannot be read now is read on the next poll, or at the end
+                    with contextlib.suppress(httpx.HTTPError, ValueError):
+                        stream(job)
                 if status["finished"]:
                     break
                 time.sleep(2)
@@ -691,7 +717,8 @@ def client(request: dict[str, Any]) -> int:
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     restore_file(path, destination)
             log = output / "remote-tool.log"
-            if log.exists():
+            streamed = getattr(transport, "streamed", False)
+            if log.exists() and not streamed:
                 print(log.read_text(), end="", flush=True)
             record.unlink(missing_ok=True)
             return int(result["exit_code"])
