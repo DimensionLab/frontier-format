@@ -12,6 +12,7 @@ pub mod field;
 pub mod frame;
 pub mod mesh;
 pub mod metrics;
+pub mod rods;
 pub mod surface;
 
 pub use entity::EntityPath;

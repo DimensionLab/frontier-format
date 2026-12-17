@@ -30,6 +30,20 @@ use arrow::ipc::writer::StreamWriter;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+/// The scalar a server sends for vertices of *context* geometry (obstacles, fixtures:
+/// points whose context field, `part` in learned-solver rollouts, is above 0.5). Renderers
+/// draw such vertices translucent and uncoloured, and ranges skip them. Far below any
+/// physical value and finite, so it survives interpolation across a triangle whose three
+/// vertices carry it.
+pub const CONTEXT_SCALAR: f32 = -3.0e38;
+
+/// `true` for [`CONTEXT_SCALAR`] (and anything interpolated between such vertices).
+pub fn is_context(v: f32) -> bool {
+    v < -1.0e38
+}
+
+pub const VTK_LINE: i32 = 3;
+pub const VTK_POLY_LINE: i32 = 4;
 pub const VTK_TRIANGLE: i32 = 5;
 pub const VTK_POLYGON: i32 = 7;
 pub const VTK_PIXEL: i32 = 8;
