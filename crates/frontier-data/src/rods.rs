@@ -25,6 +25,9 @@ pub struct Tubes {
     radius: f32,
     /// Centreline vertex behind every tube vertex, in tube vertex order.
     source: Vec<u32>,
+    /// Radius per mesh point (branching vessel trees taper); `radius` where absent or not
+    /// positive.
+    radii: Option<Vec<f32>>,
 }
 
 /// The segments of the line and poly-line cells of a padded cell array.
@@ -173,7 +176,23 @@ impl Tubes {
             sides,
             radius,
             source,
+            radii: None,
         })
+    }
+
+    /// Per-point radii (indexed by mesh point), for tubes that taper.
+    pub fn with_radii(mut self, radii: Vec<f32>) -> Self {
+        self.radii = Some(radii);
+        self
+    }
+
+    fn radius_at(&self, v: u32) -> f32 {
+        self.radii
+            .as_ref()
+            .and_then(|r| r.get(v as usize))
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(self.radius)
     }
 
     pub fn radius(&self) -> f32 {
@@ -236,6 +255,7 @@ impl Tubes {
             .collect();
         for c in &self.chains {
             let pts: Vec<[f32; 3]> = c.iter().map(|&v| at(v)).collect();
+            let radii: Vec<f32> = c.iter().map(|&v| self.radius_at(v)).collect();
             let n = pts.len();
             let mut normal: Option<[f32; 3]> = None;
             for i in 0..n {
@@ -256,9 +276,10 @@ impl Tubes {
                 normal = Some(nrm);
                 let bin = cross(t, nrm);
                 let p = pts[i];
+                let r = radii[i];
                 for &(ca, sa) in &angles {
                     for k in 0..3 {
-                        out.push(p[k] + self.radius * (ca * nrm[k] + sa * bin[k]));
+                        out.push(p[k] + r * (ca * nrm[k] + sa * bin[k]));
                     }
                 }
             }
@@ -337,6 +358,24 @@ mod tests {
                 assert!((p[a] - p[b]).abs() < 1e-6 && (p[a + 1] - p[b + 1]).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn per_point_radii_taper_the_tube() {
+        let t = Tubes::from_segments(&[[0, 1]], 0.1, 4)
+            .unwrap()
+            .with_radii(vec![0.2, 0.05]);
+        let p = t.positions(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let r = |v: usize| (p[3 * v + 1].powi(2) + p[3 * v + 2].powi(2)).sqrt();
+        assert!((r(0) - 0.2).abs() < 1e-6 && (r(4) - 0.05).abs() < 1e-6);
+        // Points without a positive radius keep the tube radius.
+        let t = Tubes::from_segments(&[[0, 1]], 0.1, 4)
+            .unwrap()
+            .with_radii(vec![0.0]);
+        let p = t.positions(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert!(
+            (r(0) - 0.1).abs() < 1e-6 || ((p[1].powi(2) + p[2].powi(2)).sqrt() - 0.1).abs() < 1e-6
+        );
     }
 
     #[test]
