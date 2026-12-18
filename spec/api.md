@@ -652,6 +652,27 @@ deleted project, is left out of the list and the stream. The four routes need a 
 caller (`auth.self`) and write no audit records. Which kinds a person sees, and how, is the
 app's `notifications.*` settings.
 
+### Interactive examples
+
+The public API behind the example pages under `/docs/examples/` (`routes/interactive_examples.rs`).
+Off unless `examples.enabled`; then every route answers 404 `{status: "examples_disabled"}`. Limits
+and prices are `examples.*` settings.
+
+| Method   | Path                                     | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| -------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET      | `/api/v1/examples/interactive`           | Public. `{examples: [spec], quota: {used, limit, resets_at, signed_in}, consent_text, privacy_url, profile_questions: [{id, label, kind, choices}]}`. The specs come from `python -m frontier.examples list --json` in the job interpreter (`compute.python`), cached for 10 minutes                                                                                                                                                                                                                                      |
+| POST     | `/api/v1/examples/{id}/runs`             | Public. `{params, level?}`, validated against the spec (400). Cache hit: 200 `{run_id, status: "done", cached: true}`, never counted. The same rollout in flight: 202 with that run. Else, in order, the monthly spend cap (remote runs), runs in flight, the caller's daily quota; 202 `{run_id, status: "queued"}` or 429 `{reason: "cap" \| "busy" \| "quota", sign_in, retry_after}` with `Retry-After`. Anonymous callers are keyed by HMAC-SHA256 of their address under a daily salt; signed-in callers by account |
+| GET      | `/api/v1/examples/runs/{run_id}`         | Public. `{status: queued \| running \| done \| failed, progress, cached, error?, meta?}`                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| GET      | `/api/v1/examples/runs/{run_id}/rollout` | Public. The `.frr` (`application/octet-stream`, gzip when accepted, `ETag` = cache key, immutable). 409 until done                                                                                                                                                                                                                                                                                                                                                                                                        |
+| GET, PUT | `/api/v1/examples/profile`               | Signed-in callers. `{questions, answers, consent_text, privacy_url}`; PUT `{answers: {id: text}}`, every question optional                                                                                                                                                                                                                                                                                                                                                                                                |
+| GET      | `/api/v1/admin/examples/runs`            | `settings.write`. The run log, newest first: `?since=&example=&signed_in=true&limit=&format=csv`; JSON `{runs, month: {since, spent_usd, cap_usd}}` or CSV                                                                                                                                                                                                                                                                                                                                                                |
+
+Execution: with `examples.endpoint` the server submits `{"job": "example_rollout", example, params,
+level}` to that RunPod Serverless endpoint and polls it; the worker returns `{frr_base64,
+gpu_seconds}`. Without one it runs `python -m frontier_deploy example-rollout --example <id> --level
+<level> --params <json> --out <file>` (stdout `{"progress": x}` lines) with `examples.run_timeout_secs`.
+The estimated cost of a remote run is its GPU seconds times `examples.gpu_cost_per_second_usd`.
+
 ## JobSpec
 
 ```json
