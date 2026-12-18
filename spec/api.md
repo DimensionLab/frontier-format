@@ -673,6 +673,21 @@ gpu_seconds}`. Without one it runs `python -m frontier_deploy example-rollout --
 <level> --params <json> --out <file>` (stdout `{"progress": x}` lines) with `examples.run_timeout_secs`.
 The estimated cost of a remote run is its GPU seconds times `examples.gpu_cost_per_second_usd`.
 
+**Run it yourself.** A page on another site may call the four public routes above (not
+`profile`) when its exact origin is in `examples.allowed_origins` (`examples_cors.rs`). Such
+requests are anonymous: cookies, `Authorization` and the CSRF header are dropped, answers carry
+`Access-Control-Allow-Origin: <origin>` and `Access-Control-Allow-Credentials: false`, and a
+preflight that asks for Private Network Access gets `Access-Control-Allow-Private-Network: true`.
+An unlisted origin is refused (403, no CORS headers) and noted for the desktop app.
+`GET /interactive` also returns `open_project_url`: `/projects/new` when this server serves the web
+app, else `null`.
+
+| Method | Path                                        | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------ | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/api/v1/admin/examples/origins`            | `settings.write`. `{pending: [{origin, first_seen, last_seen, requests}], allowed, once: [{origin, until}], examples_enabled}`: origins refused recently, for the desktop app's "Allow once / Always / Deny"                                                                                                                                                                                                                                             |
+| POST   | `/api/v1/admin/examples/origins`            | `settings.write`. `{origin, decision: "once" \| "deny" \| "forget"}`, kept by this process (once: 8 h, deny: 24 h). Always is a change of `examples.allowed_origins` (server scope, applies at once) through `PATCH /api/v1/settings`                                                                                                                                                                                                                    |
+| POST   | `/api/v1/projects/from-interactive-example` | `projects.write`. `{example, level?, params?, name?}`, validated against the spec; `python -m frontier.examples project` writes the example's problem as a `task: learned_solver` job on the shipped model (by name and sha256, `train.steps: 0`). 201 `{id, project, board_id, level, params, model, config, readme}`; the board carries the config inline, the verification plot, the rollout viewer and the README. Works with `examples.enabled` off |
+
 ## JobSpec
 
 ```json
