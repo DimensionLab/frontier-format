@@ -199,19 +199,7 @@ def execute(
         }
         argv = replace(request["argv"], mappings)
         argv[0] = sys.executable
-        if (
-            len(argv) < 3
-            or argv[1] != "-m"
-            or argv[2]
-            not in {
-                "frontier_train",
-                "frontier_eval",
-                "frontier_data",
-                "frontier_prep",
-                "frontier_data.board_run",
-                "frontier_train.field_study",
-            }
-        ):
+        if len(argv) < 3 or argv[1] != "-m" or argv[2] not in REMOTE_TOOLS:
             raise ValueError("Unsupported remote tool")
         env = {
             k: v
@@ -291,10 +279,39 @@ def progress(step: str, message: str, done: int = 0, total: int = 0) -> None:
     emit("step.progress", step, data=data)
 
 
+#: The modules a remote job may run (``python -m <module> ...``).
+REMOTE_TOOLS = frozenset(
+    {
+        "frontier_train",
+        "frontier_eval",
+        "frontier_data",
+        "frontier_prep",
+        "frontier_data.board_run",
+        "frontier_train.field_study",
+        # simulation, verification and path-traced rendering of a learned-solver showcase
+        "frontier_showcase.pipeline",
+    }
+)
+
 #: Optional libraries an environment can add to its runtime, by name. The names are fixed
 #: here so that a request cannot make the runtime install an arbitrary package.
 EXTRAS: dict[str, list[str]] = {
     "physicsnemo": ["nvidia-physicsnemo>=2.2,<3", "torch_geometric>=2.6", "safetensors>=0.4"],
+    # a renderer, not a library: see TOOLS
+    "render": [],
+}
+
+#: Programs an extra adds, downloaded from a fixed URL and checked against a fixed SHA-256,
+#: then linked into the extras folder's ``bin`` (which the worker puts on ``PATH``). Blender
+#: is the official Linux x64 LTS build (Cycles with CUDA and OptiX); the same version as the
+#: renders the showcase pipeline was tuned on, so a cloud render matches a local one.
+TOOLS: dict[str, dict[str, Any]] = {
+    "render": {
+        "name": "blender",
+        "url": "https://download.blender.org/release/Blender5.2/blender-5.2.3-linux-x64.tar.xz",
+        "sha256": "78486c018b4443efe5e75ab54c290ed8c15abafd249b862c2c9ce2530a918eec",
+        "binary": "blender-5.2.3-linux-x64/blender",
+    },
 }
 _CODE_SKIP = {"__pycache__", "tests", ".pytest_cache", ".ruff_cache", "node_modules"}
 
@@ -387,23 +404,31 @@ def install_extras(root: Path, names: list[str]) -> Path:
     if unknown:
         raise ValueError(f"Unknown extra {unknown[0]!r}; known: {', '.join(sorted(EXTRAS))}")
     specs = sorted({s for n in names for s in EXTRAS[n]})
-    key = hashlib.sha256(json.dumps([specs, sys.version]).encode()).hexdigest()[:16]
+    tools = [TOOLS[n] for n in sorted(set(names)) if n in TOOLS]
+    key = hashlib.sha256(
+        json.dumps([specs, [t["sha256"] for t in tools], sys.version]).encode()
+    ).hexdigest()[:16]
     target = root.parent / f"extras-{key}"
     done = target / ".frontier-extras.json"
     with (root.parent / f"extras-{key}.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if done.is_file():
             return target
-        uv = shutil.which("uv")
-        if not uv:
-            raise ValueError("Installing extras needs uv on the runtime image")
-        base = [uv, "pip", "install", "--python", sys.executable]
-        plan = subprocess.run([*base, "--dry-run", *specs], capture_output=True, text=True)
-        if plan.returncode != 0:
-            raise ValueError(f"Cannot resolve the extras: {plan.stderr.strip()[-800:]}")
-        pins = re.findall(r"^\s*\+\s+(\S+==\S+)\s*$", plan.stdout + plan.stderr, re.M)
+        pins: list[str] = []
+        base: list[str] = []
+        if specs:
+            uv = shutil.which("uv")
+            if not uv:
+                raise ValueError("Installing extras needs uv on the runtime image")
+            base = [uv, "pip", "install", "--python", sys.executable]
+            plan = subprocess.run([*base, "--dry-run", *specs], capture_output=True, text=True)
+            if plan.returncode != 0:
+                raise ValueError(f"Cannot resolve the extras: {plan.stderr.strip()[-800:]}")
+            pins = re.findall(r"^\s*\+\s+(\S+==\S+)\s*$", plan.stdout + plan.stderr, re.M)
         shutil.rmtree(target, ignore_errors=True)
         target.mkdir(parents=True)
+        for tool in tools:
+            install_tool(target, tool)
         if pins:
             installed = subprocess.run(
                 [*base, "--target", str(target), "--no-deps", *pins],
@@ -415,6 +440,35 @@ def install_extras(root: Path, names: list[str]) -> Path:
                 raise ValueError(f"Cannot install the extras: {installed.stderr.strip()[-800:]}")
         done.write_text(json.dumps({"extras": sorted(names), "installed": pins}, indent=1))
     return target
+
+
+def install_tool(target: Path, tool: dict[str, Any]) -> Path:
+    """Download ``tool["url"]``, check its SHA-256, unpack it under ``target/tools`` and link
+    its binary into ``target/bin``. Returns the link."""
+    import tarfile
+    import urllib.request
+
+    archive = target / "tools" / Path(tool["url"]).name
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(tool["url"], timeout=60) as response, archive.open("wb") as out:
+        while block := response.read(4 * 1024**2):
+            digest.update(block)
+            out.write(block)
+    if digest.hexdigest() != tool["sha256"]:
+        shutil.rmtree(target, ignore_errors=True)
+        raise ValueError(f"Checksum mismatch for {tool['url']}")
+    with tarfile.open(archive) as tar:
+        tar.extractall(archive.parent, filter="tar")
+    archive.unlink()
+    binary = archive.parent / tool["binary"]
+    if not binary.is_file():
+        shutil.rmtree(target, ignore_errors=True)
+        raise ValueError(f"{tool['binary']} is not in {tool['url']}")
+    link = target / "bin" / tool["name"]
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(binary)
+    return link
 
 
 def worker_command(
@@ -445,6 +499,7 @@ def worker_command(
             f'extra=$("$py" -m frontier_data.remote extras --root "$root" '
             f"--json {shlex.quote(json.dumps(extras))} | tail -n 1)",
             'export PYTHONPATH="$PYTHONPATH:$extra"',
+            '[ -d "$extra/bin" ] && export PATH="$extra/bin:$PATH"',
         ]
     lines.append('exec "$py" ' + " ".join(shlex.quote(a) for a in worker))
     return ["bash", "-c", "\n".join(lines)]

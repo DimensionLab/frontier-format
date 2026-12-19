@@ -264,6 +264,51 @@ def test_extras_are_named_never_free_text(tmp_path):
         install_extras(tmp_path / "transfers", ["requests; import os"])
 
 
+def test_remote_tools_include_the_showcase_pipeline():
+    from frontier_data.remote import REMOTE_TOOLS
+
+    assert "frontier_showcase.pipeline" in REMOTE_TOOLS
+    assert "frontier_showcase" not in REMOTE_TOOLS
+
+
+def test_a_tool_extra_is_checked_and_linked_into_bin(tmp_path, monkeypatch):
+    import hashlib
+    import tarfile
+
+    from frontier_data import remote
+
+    payload = tmp_path / "src" / "tool-1.0" / "tool"
+    payload.parent.mkdir(parents=True)
+    payload.write_text("#!/bin/sh\necho tool\n")
+    archive = tmp_path / "tool-1.0.tar.xz"
+    with tarfile.open(archive, "w:xz") as tar:
+        tar.add(payload.parent, arcname="tool-1.0")
+    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    tool = {"name": "tool", "url": archive.as_uri(), "sha256": sha, "binary": "tool-1.0/tool"}
+    monkeypatch.setitem(remote.EXTRAS, "test-tool", [])
+    monkeypatch.setitem(remote.TOOLS, "test-tool", tool)
+    target = remote.install_extras(tmp_path / "transfers", ["test-tool"])
+    assert (target / "bin" / "tool").resolve().read_text().startswith("#!/bin/sh")
+    # a second call reuses the folder
+    assert remote.install_extras(tmp_path / "transfers", ["test-tool"]) == target
+
+    bad = {**tool, "sha256": "0" * 64}
+    with pytest.raises(ValueError, match="Checksum mismatch"):
+        remote.install_tool(tmp_path / "other", bad)
+    assert not (tmp_path / "other").exists()
+
+
+def test_render_extra_pins_blender():
+    from frontier_data.remote import EXTRAS, TOOLS, worker_command
+
+    assert "render" in EXTRAS
+    blender = TOOLS["render"]
+    assert blender["url"].startswith("https://download.blender.org/")
+    assert len(blender["sha256"]) == 64
+    command = worker_command("/r", {"argv": []}, "abc", ["render"])[2]
+    assert 'export PATH="$extra/bin:$PATH"' in command
+
+
 def test_hard_links_of_a_versioned_dataset_travel_as_regular_files(tmp_path):
     import os
 
