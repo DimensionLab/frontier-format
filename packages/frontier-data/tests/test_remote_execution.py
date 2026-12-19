@@ -318,3 +318,31 @@ def test_the_remote_log_is_printed_as_it_is_written(capsys):
     assert asked == [0, 1]
     assert capsys.readouterr().out.splitlines() == ["epoch 1", "epoch 2", "  detail"]
     assert transport.streamed
+
+
+def test_model_file_input_keeps_its_name_and_changes_come_back(tmp_path):
+    # The model-file check reads the suffix; a file input used to arrive named "file".
+    source = tmp_path / "source" / "extras.py"
+    source.parent.mkdir()
+    source.write_text(
+        "import pathlib\n"
+        "print('loaded ' + pathlib.Path(__file__).name)\n"
+        "pathlib.Path(__file__).with_name('extras.py').write_text('# changed\\n')\n"
+    )
+    archive = tmp_path / "file.tar"
+    digest = pack(source, archive)
+    archive.rename(tmp_path / digest)
+    request = {
+        "protocol": 1,
+        "inputs": [{"path": str(source), "digest": digest, "file": True}],
+        "argv": ["python", "-m", "frontier_train", "--model-file", str(source), "models"],
+        "output": "/original/output",
+        "step": "train",
+    }
+    result = execute(request, tmp_path)
+    unpack(tmp_path / result["digest"], tmp_path / "result")
+    log = (tmp_path / "result/remote-tool.log").read_text()
+    assert result["exit_code"] == 0, log
+    assert "loaded extras.py" in log
+    changed = tmp_path / "result/.frontier-input-changes/0/file"
+    assert changed.read_text() == "# changed\n"

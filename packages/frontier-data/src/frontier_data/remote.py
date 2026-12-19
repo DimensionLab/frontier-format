@@ -85,6 +85,12 @@ def unpack(archive: Path, root: Path) -> None:
         tar.extractall(root, members=members, filter="data")
 
 
+def _input_name(path: str) -> str:
+    """The last component of an input path from either platform, or "file" when it has none."""
+    name = re.split(r"[\\/]", path)[-1]
+    return "file" if name in ("", ".", "..") else name
+
+
 def pack(source: Path, archive: Path) -> str:
     # dereference: a versioned dataset keeps unchanged files as hard links between versions;
     # each one travels as a regular file, which is the only kind the other side accepts
@@ -162,7 +168,15 @@ def execute(
                 raise ValueError("Input checksum mismatch")
             dest = work / f"input-{index}"
             unpack(archive, dest)
-            mappings[item["path"]] = str(dest / "file" if item["file"] else dest)
+            if item["file"]:
+                # A file travels as "file"; it runs under its own name, which tools may read
+                # (a model file is told apart by its suffix).
+                named = dest / _input_name(item["path"])
+                if named.name != "file":
+                    (dest / "file").rename(named)
+                mappings[item["path"]] = str(named)
+            else:
+                mappings[item["path"]] = str(dest)
         output = work / "output"
         output.mkdir()
         if request["output"] in mappings:
@@ -245,14 +259,13 @@ def execute(
                 log.write(line)
         code = proc.wait()
         finished.set()
-        for index, _item in enumerate(request["inputs"]):
+        for index, item in enumerate(request["inputs"]):
             directory = work / f"input-{index}"
             for path in directory.rglob("*"):
                 if not path.is_file() or before.get(str(path)) == digest_file(path):
                     continue
-                changed = (
-                    output / ".frontier-input-changes" / str(index) / path.relative_to(directory)
-                )
+                relative = Path("file") if item["file"] else path.relative_to(directory)
+                changed = output / ".frontier-input-changes" / str(index) / relative
                 changed.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, changed)
         # Restore original paths before synchronizing manifests back to the owner.
