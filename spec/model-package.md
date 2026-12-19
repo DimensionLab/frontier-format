@@ -1,13 +1,22 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Model package format (`frontier-model` v1)
+# Model package format (`frontier-model` 1.1)
 
 A trained physics model as one self-describing unit: the network in one or more formats, every
 constant needed to turn physical inputs into network inputs and back, where the model came
 from, how well it did, and where it may be used. A package is what a registry stores, what an
 inference server loads, and what is copied onto an embedded device.
 
-Status: normative for version 1. Readers must reject a `version` they do not know.
+Status: normative for version 1, minor version 1. Readers must reject a `version` they do not
+know.
+
+**Changes in 1.1.** A surface model may read per-point input features besides the position
+(the trainer's `data.point_features`: `normals`, `area`, `sdf`, `closest`). Each is a graph
+input of its own after `points` and `cond`, declared in `inputs` and described in
+`preprocessing.point_features` and `preprocessing.features`. The manifest records
+`"minor_version": 1`. A 1.0 package has no `minor_version`, no feature inputs, and loads
+unchanged. A 1.0 reader can load a 1.1 package without features. It cannot feed one with
+features, and fails on the missing graph inputs.
 
 ## Layout
 
@@ -32,6 +41,7 @@ SHA-256. Weight files do not compress, which is why the tar is not gzipped.
 ```jsonc
 {
   "format": "frontier-model", "version": 1,
+  "minor_version": 1,                       // absent (0) before per-point input features
   "name": "ahmed-transolver-lite",          // [a-z0-9._-]+, the registry's model name
   "model_version": "1.0.0",                 // free-form; semantic versions recommended
   "created_at": "2026-10-11T00:00:00Z",
@@ -81,6 +91,7 @@ Surface models (`task: surface`):
 | ---------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------- |
 | `points` (in)                      | `[batch, n_points, 3]` | prediction locations, `(xyz - center) / scale`                                                  |
 | `cond` (in)                        | `[batch, C]`           | conditioning vector, z-scored (`[batch, 1]` of zeros when the model has none)                   |
+| `<feature>` (in, 1.1)              | `[batch, n_points, F]` | one per name in `preprocessing.point_features`, in that order, transformed as `features` states |
 | `p` (out)                          | `[batch, n_points, 1]` | the surface field, normalised                                                                   |
 | `cd` (out)                         | `[batch, 1]`           | drag coefficient, normalised                                                                    |
 | `p_std`, `cd_std` (out, ensembles) | as above               | standard deviation over the members, in normalised units (multiply by `std`, do not add `mean`) |
@@ -105,6 +116,13 @@ states stacked on the last axis, oldest first), optional `cond` `[batch, P]`, `s
   },
   "conditions": {"names": [...], "mean": [...], "std": [...], "units": "mm",
                  "definition": "one value per name, in this order; z-scored with mean/std"},
+  // 1.1, only for a model with per-point input features
+  "point_features": ["normals", "area"],     // graph inputs after points and cond, in order
+  "features": {
+    "normals": {"input": "normals", "width": 3, "argument": "normals", "transform": "none"},
+    "area":    {"input": "area", "width": 1, "argument": "areas",
+                "transform": "log-relative-mean", "floor": 1e-6}
+  },
   // transient only
   "state": {"fields", "channels", "slices", "aux_fields", "n_state", "n_channels",
             "mean", "std", "history", "lead", "stride", "dt", "predict"},
@@ -120,6 +138,19 @@ A reader with more points than `chunk_size` shuffles the point indices once, fee
 chunks of the shuffled order, tops the last chunk up to `chunk_size` with randomly drawn points
 whose outputs are discarded, and averages scalar outputs over chunks. The seed only changes
 which points share a chunk.
+
+**Per-point input features (1.1).** The caller gives physical values per point; `argument`
+names the reader's argument for them (`normals`, `areas`, or the feature name). A reader
+transforms them over all points of the geometry before chunking, and feeds each chunk the
+rows of its points:
+
+| `transform`         | network input                                        | features         |
+| ------------------- | ---------------------------------------------------- | ---------------- |
+| `none`              | the value as given (outward unit normals)            | `normals`        |
+| `log-relative-mean` | `log(max(v / mean(v), floor))`, mean over all points | `area`           |
+| `scale`             | `v / points.scale`                                   | `sdf`, `closest` |
+
+A reader refuses a package whose features use a transform it does not know.
 
 ### `postprocessing`
 
