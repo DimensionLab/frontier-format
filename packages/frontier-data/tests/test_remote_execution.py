@@ -210,6 +210,7 @@ def test_code_overlay_is_content_addressed_and_leaves_caches_out(tmp_path):
     (source / "__init__.py").touch()  # a new time, the same content
     assert pack_code(packages, tmp_path / "b.tar") == first
     with tarfile.open(tmp_path / "a.tar") as tar:
+        # no pyproject.toml: no distribution info
         assert tar.getnames() == ["alpha/src/alpha", "alpha/src/alpha/__init__.py"]
     (source / "__init__.py").write_text("VALUE = 2\n")
     assert pack_code(packages, tmp_path / "c.tar") != first
@@ -346,3 +347,41 @@ def test_model_file_input_keeps_its_name_and_changes_come_back(tmp_path):
     assert "loaded extras.py" in log
     changed = tmp_path / "result/.frontier-input-changes/0/file"
     assert changed.read_text() == "# changed\n"
+
+
+def test_sent_code_announces_its_entry_points(tmp_path):
+    import subprocess
+    import sys
+
+    from frontier_data.remote import pack_code, unpack
+
+    packages = tmp_path / "packages"
+    module = packages / "alpha-plugin" / "src" / "alpha_plugin"
+    module.mkdir(parents=True)
+    (module / "__init__.py").write_text("class Solver:\n    pass\n")
+    (packages / "alpha-plugin" / "pyproject.toml").write_text(
+        '[project]\nname = "alpha-plugin"\nversion = "1.2.3"\n\n'
+        '[project.entry-points."frontier.solvers"]\nalpha = "alpha_plugin:Solver"\n'
+    )
+    first = pack_code(packages, tmp_path / "a.tar")
+    assert pack_code(packages, tmp_path / "b.tar") == first
+    unpack(tmp_path / "a.tar", tmp_path / "code")
+    src = tmp_path / "code" / "alpha-plugin" / "src"
+    assert (src / "alpha_plugin-1.2.3.dist-info" / "entry_points.txt").is_file()
+    # a fresh interpreter with only the sent code on its path finds the entry point
+    found = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from importlib.metadata import entry_points, version; "
+            "(ep,) = entry_points(group='frontier.solvers', name='alpha'); "
+            "print(ep.load().__name__, version('alpha-plugin'))",
+            str(src),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert found.stdout.split() == ["Solver", "1.2.3"]

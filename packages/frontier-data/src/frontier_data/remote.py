@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import errno
 import hashlib
+import io
 import json
 import os
 import re
@@ -305,11 +306,52 @@ def code_root() -> Path | None:
     return packages if (packages / "frontier-data" / "src" / "frontier_data").is_dir() else None
 
 
+def _distribution_info(project: Path) -> tuple[str, dict[str, bytes]] | None:
+    """The `.dist-info` folder name and files that announce a package's entry points.
+
+    The runtime runs the sent code from the module path without installing it, so without
+    these its plugins (solvers, problems, examples, ...) would not be found. They are read
+    from `pyproject.toml`; a package without a name there gets none."""
+    import tomllib
+
+    try:
+        meta = tomllib.loads(project.read_text()).get("project", {})
+    except (OSError, ValueError):
+        return None
+    name, version = meta.get("name"), meta.get("version", "0")
+    if not isinstance(name, str) or not name:
+        return None
+    files = {"METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode()}
+    groups = meta.get("entry-points", {})
+    if groups:
+        lines: list[str] = []
+        for group in sorted(groups):
+            lines.append(f"[{group}]")
+            lines += [f"{key} = {value}" for key, value in sorted(groups[group].items())]
+            lines.append("")
+        files["entry_points.txt"] = "\n".join(lines).encode()
+    folder = f"{re.sub(r'[-_.]+', '_', name).lower()}-{version}.dist-info"
+    return folder, files
+
+
 def pack_code(packages: Path, archive: Path) -> str:
     """Archive the `src` tree of every package under `packages` as `<package>/src/...`,
-    without caches and tests, with fixed metadata: the same code gives the same digest."""
+    without caches and tests, with fixed metadata: the same code gives the same digest.
+    Each package also gets `<package>/src/<name>-<version>.dist-info` with its entry points,
+    so the runtime finds its plugins on the module path."""
     with tarfile.open(archive, "w", dereference=True) as tar:
         for source in sorted(packages.glob("*/src")):
+            info_files = _distribution_info(source.parent / "pyproject.toml")
+            if info_files is not None:
+                folder, files = info_files
+                base = source.relative_to(packages) / folder
+                entry = tarfile.TarInfo(base.as_posix())
+                entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(entry)
+                for file_name, data in files.items():
+                    entry = tarfile.TarInfo((base / file_name).as_posix())
+                    entry.size, entry.mode = len(data), 0o644
+                    tar.addfile(entry, io.BytesIO(data))
             for path in sorted(source.rglob("*")):
                 relative = path.relative_to(packages)
                 if _CODE_SKIP.intersection(relative.parts) or path.suffix in (
