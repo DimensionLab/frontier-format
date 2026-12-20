@@ -297,6 +297,9 @@ REMOTE_TOOLS = frozenset(
 #: here so that a request cannot make the runtime install an arbitrary package.
 EXTRAS: dict[str, list[str]] = {
     "physicsnemo": ["nvidia-physicsnemo>=2.2,<3", "torch_geometric>=2.6", "safetensors>=0.4"],
+    # articulated bodies (NVIDIA Newton) for extension problems such as airbag/dummy: what
+    # frontier-nedo's own `articulated` extra holds
+    "articulated": ["newton>=1.9"],
     # a renderer, not a library: see TOOLS
     "render": [],
 }
@@ -314,6 +317,45 @@ TOOLS: dict[str, dict[str, Any]] = {
     },
 }
 _CODE_SKIP = {"__pycache__", "tests", ".pytest_cache", ".ruff_cache", "node_modules"}
+
+#: An extension the runtime may install besides the named extras: a distribution from an
+#: https git repository, pinned to a commit (what `installed_extensions` sends).
+_EXTENSION = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])? @ git\+https://[A-Za-z0-9.-]+"
+    r"/[A-Za-z0-9._/-]+\.git@[0-9a-f]{40}(#subdirectory=[A-Za-z0-9._/-]+)?"
+)
+#: A package the installer's dry run would add: `name==version` or `name @ url`.
+_PLANNED = re.compile(r"^\s*\+\s+(\S+==\S+|\S+ @ \S+)\s*$", re.M)
+
+
+def installed_extensions() -> list[str]:
+    """The extensions installed here from a git repository, as requirements pinned to the
+    installed commit (`name @ git+https://host/owner/repo.git@<commit>`). A job sent to an
+    environment installs them there, so a problem an extension registers runs the same
+    code on the GPU machine. Editable and index installs are not listed: a source checkout
+    sends its packages as the code overlay, and an index package is in the image or not."""
+    from importlib import metadata
+
+    out: set[str] = set()
+    for dist in metadata.distributions():
+        if not any(ep.group == "frontier.plugins" for ep in dist.entry_points):
+            continue
+        try:
+            direct = json.loads(dist.read_text("direct_url.json") or "{}")
+        except ValueError:
+            continue
+        vcs = direct.get("vcs_info") or {}
+        url = str(direct.get("url", ""))
+        commit = str(vcs.get("commit_id", ""))
+        if vcs.get("vcs") != "git" or not url.startswith("https://") or not commit:
+            continue
+        repo = url.removesuffix(".git") + ".git"
+        spec = f"{dist.metadata['Name']} @ git+{repo}@{commit}"
+        if sub := direct.get("subdirectory"):
+            spec += f"#subdirectory={sub}"
+        if _EXTENSION.fullmatch(spec):
+            out.add(spec)
+    return sorted(out)
 
 
 def code_root() -> Path | None:
@@ -397,13 +439,16 @@ def install_extras(root: Path, names: list[str]) -> Path:
     torch stays in use. The folder is on the environment's volume: a later machine with the
     same image reuses it."""
     import fcntl
-    import re
     import subprocess
 
-    unknown = [n for n in names if n not in EXTRAS]
+    extensions = [n for n in names if _EXTENSION.fullmatch(n)]
+    unknown = [n for n in names if n not in EXTRAS and n not in extensions]
     if unknown:
-        raise ValueError(f"Unknown extra {unknown[0]!r}; known: {', '.join(sorted(EXTRAS))}")
-    specs = sorted({s for n in names for s in EXTRAS[n]})
+        raise ValueError(
+            f"Unknown extra {unknown[0]!r}; known: {', '.join(sorted(EXTRAS))}, or an "
+            "extension from an https git repository pinned to a commit"
+        )
+    specs = sorted({s for n in names if n in EXTRAS for s in EXTRAS[n]} | set(extensions))
     tools = [TOOLS[n] for n in sorted(set(names)) if n in TOOLS]
     key = hashlib.sha256(
         json.dumps([specs, [t["sha256"] for t in tools], sys.version]).encode()
@@ -424,7 +469,7 @@ def install_extras(root: Path, names: list[str]) -> Path:
             plan = subprocess.run([*base, "--dry-run", *specs], capture_output=True, text=True)
             if plan.returncode != 0:
                 raise ValueError(f"Cannot resolve the extras: {plan.stderr.strip()[-800:]}")
-            pins = re.findall(r"^\s*\+\s+(\S+==\S+)\s*$", plan.stdout + plan.stderr, re.M)
+            pins = _PLANNED.findall(plan.stdout + plan.stderr)
         shutil.rmtree(target, ignore_errors=True)
         target.mkdir(parents=True)
         for tool in tools:
@@ -481,24 +526,27 @@ def worker_command(
     import shlex
 
     worker = ["-m", "frontier_data.remote", "worker", "--root", root, "--json", json.dumps(payload)]
-    if not code:
+    if not code and not extras:
         return ["python", *worker]
     lines = [
         "set -e",
         f"root={shlex.quote(root)}",
         'py=/opt/venv/bin/python; [ -x "$py" ] || py=$(command -v python3 || command -v python)',
-        f'code="$root/code-{code}"',
-        'if [ ! -d "$code" ]; then rm -rf "$code.$$"; mkdir -p "$code.$$"; '
-        f'tar xf "$root/{code}" -C "$code.$$"; '
-        'mv "$code.$$" "$code" 2>/dev/null || rm -rf "$code.$$"; fi',
-        'for d in "$code"/*/src; do PYTHONPATH="$d${PYTHONPATH:+:$PYTHONPATH}"; done',
-        "export PYTHONPATH",
     ]
+    if code:
+        lines += [
+            f'code="$root/code-{code}"',
+            'if [ ! -d "$code" ]; then rm -rf "$code.$$"; mkdir -p "$code.$$"; '
+            f'tar xf "$root/{code}" -C "$code.$$"; '
+            'mv "$code.$$" "$code" 2>/dev/null || rm -rf "$code.$$"; fi',
+            'for d in "$code"/*/src; do PYTHONPATH="$d${PYTHONPATH:+:$PYTHONPATH}"; done',
+            "export PYTHONPATH",
+        ]
     if extras:
         lines += [
             f'extra=$("$py" -m frontier_data.remote extras --root "$root" '
             f"--json {shlex.quote(json.dumps(extras))} | tail -n 1)",
-            'export PYTHONPATH="$PYTHONPATH:$extra"',
+            'export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$extra"',
             '[ -d "$extra/bin" ] && export PATH="$extra/bin:$PATH"',
         ]
     lines.append('exec "$py" ' + " ".join(shlex.quote(a) for a in worker))
@@ -743,8 +791,12 @@ def client(request: dict[str, Any]) -> int:
                 if not transport.info(payload["code"])["exists"]:
                     print("Staging the code of this server", flush=True)
                     transport.upload(payload["code"], archive)
-                if connection.get("extras"):
-                    payload["extras"] = sorted(connection["extras"])
+            # extras and extensions apply with or without an overlay: a server installed
+            # from wheels sends no code, and its extensions still have to be there
+            if not serverless:
+                wanted = [*(connection.get("extras") or []), *installed_extensions()]
+                if wanted:
+                    payload["extras"] = sorted(set(wanted))
             record = output / ".remote-job.json"
             fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
             prior = json.loads(record.read_text()) if record.exists() else {}

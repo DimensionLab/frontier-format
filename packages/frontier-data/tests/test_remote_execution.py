@@ -264,6 +264,64 @@ def test_extras_are_named_never_free_text(tmp_path):
         install_extras(tmp_path / "transfers", ["requests; import os"])
 
 
+def test_extensions_are_pinned_git_links_and_reach_the_runtime_without_an_overlay(
+    tmp_path, monkeypatch
+):
+    from frontier_data import remote
+
+    nedo = (
+        "frontier-nedo @ git+https://github.com/DimensionLab/frontier-nedo.git@"
+        + "9ecf1dc5996a43d190683192b5e4bceee23d3d59"
+    )
+    assert remote._EXTENSION.fullmatch(nedo)
+    assert remote._EXTENSION.fullmatch(nedo.replace("frontier-nedo @", "frontier-nedo[x,y] @"))
+    for bad in (
+        "frontier-nedo @ git+https://github.com/DimensionLab/frontier-nedo.git@main",
+        "frontier-nedo @ git+http://github.com/x/y.git@" + "0" * 40,
+        "frontier-nedo @ git+https://github.com/x/y.git@" + "0" * 40 + "; rm -rf /",
+    ):
+        assert not remote._EXTENSION.fullmatch(bad), bad
+        with pytest.raises(ValueError, match="Unknown extra"):
+            remote.install_extras(tmp_path / "transfers", [bad])
+    assert "articulated" in remote.EXTRAS
+    # a server installed from wheels sends no code: the extras still run first
+    payload = {"protocol": 1, "step": "s", "argv": ["python"]}
+    command = remote.worker_command("/data/transfers", payload, None, ["articulated", nedo])
+    assert command[:2] == ["bash", "-c"]
+    assert "frontier_data.remote extras" in command[2] and "code-" not in command[2]
+    # the installer's plan: index packages and git packages are both pinned
+    plan = " + idna==3.22\n + six @ git+https://github.com/benjaminp/six.git@65486e43\n"
+    assert remote._PLANNED.findall(plan) == [
+        "idna==3.22",
+        "six @ git+https://github.com/benjaminp/six.git@65486e43",
+    ]
+
+
+def test_installed_extensions_lists_git_installs_pinned_to_their_commit(tmp_path, monkeypatch):
+    import json as _json
+
+    from frontier_data import remote
+
+    def dist(name, direct):
+        info = tmp_path / f"{name.replace('-', '_')}-0.1.0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 0.1.0\n")
+        (info / "entry_points.txt").write_text(f"[frontier.plugins]\n{name} = x\n")
+        if direct is not None:
+            (info / "direct_url.json").write_text(_json.dumps(direct))
+
+    commit = "9ecf1dc5996a43d190683192b5e4bceee23d3d59"
+    dist(
+        "acme-solver",
+        {"url": "https://github.com/acme/solver", "vcs_info": {"vcs": "git", "commit_id": commit}},
+    )
+    dist("acme-editable", {"url": "file:///src/acme", "dir_info": {"editable": True}})
+    dist("acme-index", None)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    found = [e for e in remote.installed_extensions() if e.startswith("acme")]
+    assert found == [f"acme-solver @ git+https://github.com/acme/solver.git@{commit}"]
+
+
 def test_remote_tools_include_the_showcase_pipeline():
     from frontier_data.remote import REMOTE_TOOLS
 
