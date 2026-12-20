@@ -46,7 +46,7 @@ SHA-256. Weight files do not compress, which is why the tar is not gzipped.
   "model_version": "1.0.0",                 // free-form; semantic versions recommended
   "created_at": "2026-10-11T00:00:00Z",
   "description": "...",
-  "task": "surface",                        // surface | transient
+  "task": "surface",                        // surface | transient | learned_solver
   "sample_kind": "surface",                 // surface | grid | mesh | points
   "architecture": {
     "name": "transolver_lite", "params": {...}, "n_params": 1610054,
