@@ -99,6 +99,9 @@ def test_client_synchronizes_before_returning_and_cancels_on_signal(tmp_path, mo
         def __init__(self, http):
             pass
 
+        def info(self, digest):
+            return {"protocol": 1, "digest": digest, "exists": True, "runtime_contract": 2}
+
         def submit(self, payload):
             assert payload["output"] == str(tmp_path / "local-output")
             return "remote-job-1"
@@ -555,3 +558,39 @@ def test_sent_code_announces_its_entry_points(tmp_path):
         check=True,
     )
     assert found.stdout.split() == ["Solver", "1.2.3"]
+
+
+def test_an_extra_baked_into_the_image_is_used_as_it_is(tmp_path, monkeypatch):
+    from frontier_data import remote
+
+    monkeypatch.setitem(remote.EXTRAS, "tiny", [])
+    baked = tmp_path / "image-extras"
+    monkeypatch.setattr(remote, "BAKED_EXTRAS", baked)
+    (tmp_path / "build" / "store").mkdir(parents=True)
+    (tmp_path / "volume" / "transfers").mkdir(parents=True)
+    # the image build runs the installer once: its folder name is the job start's key
+    built = remote.install_extras(tmp_path / "build" / "store", ["tiny"])
+    assert built.name.startswith("extras-")
+    baked.mkdir()
+    built.rename(baked / built.name)
+    # a job on that image asks for the same extra: nothing is installed on the volume
+    found = remote.install_extras(tmp_path / "volume" / "transfers", ["tiny"])
+    assert found == baked / built.name
+    assert not (tmp_path / "volume" / built.name).exists()
+    assert remote.RUNTIME_CONTRACT >= 2
+
+
+def test_an_image_too_old_for_extensions_is_refused_before_the_job_starts():
+    from frontier_data.remote import RUNTIME_CONTRACT, stale_image
+
+    nedo = (
+        "frontier-nedo @ git+https://github.com/DimensionLab/frontier-nedo.git@"
+        + "9ecf1dc5996a43d190683192b5e4bceee23d3d59"
+    )
+    why = stale_image(1, False, ["physicsnemo", nedo])
+    assert why and "frontier-nedo" in why and "Dockerfile.runtime" in why
+    # the server's own code travels with the job: its installer runs instead of the image's
+    assert stale_image(1, True, [nedo]) is None
+    # named extras are what every image installs
+    assert stale_image(1, False, ["physicsnemo"]) is None
+    assert stale_image(RUNTIME_CONTRACT, False, [nedo]) is None

@@ -27,6 +27,13 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 PROTOCOL = 1
+#: What a job expects of its runtime image: bumped when the overlay layout, the extras and
+#: extension spec formats or the tools a job start needs change. Images carry theirs in the
+#: `org.dimensionlab.frontier.runtime-contract` label and `FRONTIER_RUNTIME_CONTRACT`.
+#: 2: extras accept git extensions and uploaded wheels; images may bake extras folders.
+RUNTIME_CONTRACT = 2
+#: Where an image keeps the extras folders it was built with (deploy/Dockerfile.runtime).
+BAKED_EXTRAS = Path("/opt/frontier/extras")
 MAX_UNPACKED_BYTES = 100 * 1024**3
 
 
@@ -518,6 +525,10 @@ def install_extras(root: Path, names: list[str]) -> Path:
     key = hashlib.sha256(
         json.dumps([specs, [t["sha256"] for t in tools], sys.version]).encode()
     ).hexdigest()[:16]
+    # the image may carry this very folder already: built by this function at image build
+    baked = BAKED_EXTRAS / f"extras-{key}"
+    if (baked / ".frontier-extras.json").is_file():
+        return baked
     target = root.parent / f"extras-{key}"
     done = target / ".frontier-extras.json"
     with (root.parent / f"extras-{key}.lock").open("w") as lock:
@@ -587,6 +598,23 @@ def install_tool(target: Path, tool: dict[str, Any]) -> Path:
     link.parent.mkdir(exist_ok=True)
     link.symlink_to(binary)
     return link
+
+
+def stale_image(contract: int, overlay: bool, extras: list[str]) -> str | None:
+    """Why the environment's image cannot run this job, or None. An image older than
+    RUNTIME_CONTRACT installs named extras only; extensions and uploaded wheels need a newer
+    one, unless this server sends its own code (then the newer installer runs from it)."""
+    if overlay or contract >= RUNTIME_CONTRACT:
+        return None
+    newer = [e for e in extras if _EXTENSION.fullmatch(e) or _WHEEL.fullmatch(e)]
+    if not newer:
+        return None
+    return (
+        f"The environment's image (runtime contract {contract}) cannot install extensions; "
+        f"this job needs contract {RUNTIME_CONTRACT} for {newer[0].split(' @')[0]}. Use an "
+        "image built from deploy/Dockerfile.runtime (compute.image), or run the server from "
+        "a source checkout so environments receive its code."
+    )
 
 
 def worker_command(
@@ -838,6 +866,12 @@ def client(request: dict[str, Any]) -> int:
             if any(p.is_file() and p.name != ".remote-job.json" for p in output.rglob("*")):
                 roots.append(output)
             inputs = []
+            # what the environment's image offers: an image without the field predates it
+            contract = (
+                RUNTIME_CONTRACT
+                if serverless
+                else int(transport.info("0" * 64).get("runtime_contract") or 1)
+            )
             for index, path in enumerate(roots):
                 archive = Path(temporary) / f"{index}.tar"
                 print(f"Staging {path.name}", flush=True)
@@ -876,6 +910,9 @@ def client(request: dict[str, Any]) -> int:
                     wanted.append(f"wheel:{digest}:{wheel.name}")
                 if wanted:
                     payload["extras"] = sorted(set(wanted))
+                stale = stale_image(contract, packages is not None, payload.get("extras", []))
+                if stale:
+                    raise ValueError(stale)
             record = output / ".remote-job.json"
             fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
             prior = json.loads(record.read_text()) if record.exists() else {}
