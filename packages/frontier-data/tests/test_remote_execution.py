@@ -358,6 +358,13 @@ def test_uploaded_extension_wheels_are_listed_and_installed_by_digest(tmp_path, 
     (meta / "direct_url.json").write_text(_json.dumps({"url": wheel.as_uri(), "archive_info": {}}))
     monkeypatch.syspath_prepend(str(site))
     assert wheel in remote.uploaded_extensions()
+    # a wheel in a folder this account cannot open is left out instead of failing the run
+    wheels.chmod(0)
+    try:
+        if not os.access(wheel.parent, os.X_OK):
+            assert wheel not in remote.uploaded_extensions()
+    finally:
+        wheels.chmod(0o755)
 
     # on the environment: the wheel arrived as a transfer named by its digest
     digest = hashlib.sha256(wheel.read_bytes()).hexdigest()

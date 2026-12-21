@@ -384,11 +384,21 @@ def uploaded_extensions() -> list[Path]:
         path = Path(unquote(url.path))
         if (
             path.suffix == ".whl"
-            and path.is_file()
+            and _readable(path)
             and _WHEEL.fullmatch(f"wheel:{'0' * 64}:{path.name}")
         ):
             out.add(path)
     return sorted(out)
+
+
+def _readable(path: Path) -> bool:
+    """A wheel this process can send: a file it may read. A wheel installed from a folder
+    the server's account cannot open (an operator's home) is left out, not an error, and
+    the environment keeps that package from its image."""
+    try:
+        return path.is_file() and os.access(path, os.R_OK)
+    except OSError:
+        return False
 
 
 def _wheel_name(filename: str) -> str:
