@@ -21,8 +21,8 @@
           "type": "boolean"
         },
         "allow_self_approval": {
-          "default": false,
-          "description": "Let the person who submitted a data-preparation run or started an agent session also approve it. Off: an approval is a second person's decision (four-eyes); on, for teams with a single reviewer.",
+          "default": true,
+          "description": "Permissions decide who approves: a person whose role holds `prep.approve` or `sessions.approve` may approve a data-preparation run or agent session they submitted themselves, and one without it is refused with the permission it lacks. Off: an approval is always a second person's decision (four-eyes), even for those who hold the permission. Choosing a cloud environment is never an approval: it needs `compute.manage` or the environment as one's own.",
           "title": "Allow approving one's own plans",
           "type": "boolean"
         },
