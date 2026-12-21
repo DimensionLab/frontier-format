@@ -324,6 +324,10 @@ _EXTENSION = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])? @ git\+https://[A-Za-z0-9.-]+"
     r"/[A-Za-z0-9._/-]+\.git@[0-9a-f]{40}(#subdirectory=[A-Za-z0-9._/-]+)?"
 )
+#: An extension installed on the server from an uploaded wheel (`frontier plugins install
+#: <file> --remote`, `frontier plugins dev`): the wheel travels to the environment as a
+#: transfer and is named by its digest and file name.
+_WHEEL = re.compile(r"wheel:([0-9a-f]{64}):([A-Za-z0-9][A-Za-z0-9._+-]*\.whl)")
 #: A package the installer's dry run would add: `name==version` or `name @ url`.
 _PLANNED = re.compile(r"^\s*\+\s+(\S+==\S+|\S+ @ \S+)\s*$", re.M)
 
@@ -356,6 +360,39 @@ def installed_extensions() -> list[str]:
         if _EXTENSION.fullmatch(spec):
             out.add(spec)
     return sorted(out)
+
+
+def uploaded_extensions() -> list[Path]:
+    """The extensions installed here from a wheel file (an uploaded archive or a dev build),
+    as the wheel paths, when the file is still there. A job sent to an environment sends
+    these wheels and installs them there, like the git extensions of
+    :func:`installed_extensions`."""
+    from importlib import metadata
+    from urllib.parse import unquote, urlparse
+
+    out: set[Path] = set()
+    for dist in metadata.distributions():
+        if not any(ep.group == "frontier.plugins" for ep in dist.entry_points):
+            continue
+        try:
+            direct = json.loads(dist.read_text("direct_url.json") or "{}")
+        except ValueError:
+            continue
+        url = urlparse(str(direct.get("url", "")))
+        if url.scheme != "file" or (direct.get("dir_info") or {}).get("editable"):
+            continue
+        path = Path(unquote(url.path))
+        if (
+            path.suffix == ".whl"
+            and path.is_file()
+            and _WHEEL.fullmatch(f"wheel:{'0' * 64}:{path.name}")
+        ):
+            out.add(path)
+    return sorted(out)
+
+
+def _wheel_name(filename: str) -> str:
+    return re.sub(r"[-_.]+", "-", filename.split("-")[0]).lower()
 
 
 def code_root() -> Path | None:
@@ -442,13 +479,31 @@ def install_extras(root: Path, names: list[str]) -> Path:
     import subprocess
 
     extensions = [n for n in names if _EXTENSION.fullmatch(n)]
-    unknown = [n for n in names if n not in EXTRAS and n not in extensions]
+    wheels = [m for n in names if (m := _WHEEL.fullmatch(n))]
+    unknown = [
+        n for n in names if n not in EXTRAS and n not in extensions and not _WHEEL.fullmatch(n)
+    ]
     if unknown:
         raise ValueError(
-            f"Unknown extra {unknown[0]!r}; known: {', '.join(sorted(EXTRAS))}, or an "
-            "extension from an https git repository pinned to a commit"
+            f"Unknown extra {unknown[0]!r}; known: {', '.join(sorted(EXTRAS))}, an "
+            "extension from an https git repository pinned to a commit, or an uploaded wheel"
         )
-    specs = sorted({s for n in names if n in EXTRAS for s in EXTRAS[n]} | set(extensions))
+    # an uploaded wheel arrives as a transfer named by its digest; the installer needs the
+    # wheel's own file name
+    wheel_paths: list[str] = []
+    for match in wheels:
+        digest, filename = match.group(1), match.group(2)
+        blob = root / digest
+        if not blob.is_file() or digest_file(blob) != digest:
+            raise ValueError(f"The wheel {filename} did not arrive intact")
+        named = root.parent / "wheels" / digest / filename
+        if not named.is_file():
+            named.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(blob, named)
+        wheel_paths.append(str(named))
+    specs = sorted(
+        {s for n in names if n in EXTRAS for s in EXTRAS[n]} | set(extensions) | set(wheel_paths)
+    )
     tools = [TOOLS[n] for n in sorted(set(names)) if n in TOOLS]
     key = hashlib.sha256(
         json.dumps([specs, [t["sha256"] for t in tools], sys.version]).encode()
@@ -470,6 +525,14 @@ def install_extras(root: Path, names: list[str]) -> Path:
             if plan.returncode != 0:
                 raise ValueError(f"Cannot resolve the extras: {plan.stderr.strip()[-800:]}")
             pins = _PLANNED.findall(plan.stdout + plan.stderr)
+            # the wheels themselves, not whatever the plan printed for them
+            own = {_wheel_name(Path(w).name) for w in wheel_paths}
+            pins = [
+                p
+                for p in pins
+                if re.sub(r"[-_.]+", "-", re.split(r"[=@ \[]", p)[0]).lower() not in own
+            ]
+            pins += wheel_paths
         shutil.rmtree(target, ignore_errors=True)
         target.mkdir(parents=True)
         for tool in tools:
@@ -795,6 +858,12 @@ def client(request: dict[str, Any]) -> int:
             # from wheels sends no code, and its extensions still have to be there
             if not serverless:
                 wanted = [*(connection.get("extras") or []), *installed_extensions()]
+                for wheel in uploaded_extensions():
+                    digest = digest_file(wheel)
+                    if not transport.info(digest)["exists"]:
+                        print(f"Staging the extension {wheel.name}", flush=True)
+                        transport.upload(digest, wheel)
+                    wanted.append(f"wheel:{digest}:{wheel.name}")
                 if wanted:
                     payload["extras"] = sorted(set(wanted))
             record = output / ".remote-job.json"

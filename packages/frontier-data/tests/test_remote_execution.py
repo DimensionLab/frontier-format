@@ -2,6 +2,8 @@
 
 import io
 import json
+import os
+import sys
 import tarfile
 
 import pytest
@@ -320,6 +322,64 @@ def test_installed_extensions_lists_git_installs_pinned_to_their_commit(tmp_path
     monkeypatch.syspath_prepend(str(tmp_path))
     found = [e for e in remote.installed_extensions() if e.startswith("acme")]
     assert found == [f"acme-solver @ git+https://github.com/acme/solver.git@{commit}"]
+
+
+def test_uploaded_extension_wheels_are_listed_and_installed_by_digest(tmp_path, monkeypatch):
+    import hashlib
+    import json as _json
+    import shutil
+    import subprocess
+    import zipfile
+
+    from frontier_data import remote
+
+    # a minimal wheel of an extension, installed here from that file
+    wheels = tmp_path / "uploads"
+    wheels.mkdir()
+    wheel = wheels / "acme_upload-0.1.0+dev7-py3-none-any.whl"
+    info = "acme_upload-0.1.0+dev7.dist-info"
+    with zipfile.ZipFile(wheel, "w") as z:
+        z.writestr("acme_upload/__init__.py", "VALUE = 7\n")
+        z.writestr(
+            f"{info}/METADATA", "Metadata-Version: 2.1\nName: acme-upload\nVersion: 0.1.0+dev7\n"
+        )
+        z.writestr(
+            f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        )
+        z.writestr(f"{info}/entry_points.txt", "[frontier.plugins]\nacme-upload = acme_upload\n")
+        z.writestr(f"{info}/RECORD", "")
+    site = tmp_path / "site"
+    meta = site / info
+    meta.mkdir(parents=True)
+    (meta / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: acme-upload\nVersion: 0.1.0+dev7\n"
+    )
+    (meta / "entry_points.txt").write_text("[frontier.plugins]\nacme-upload = acme_upload\n")
+    (meta / "direct_url.json").write_text(_json.dumps({"url": wheel.as_uri(), "archive_info": {}}))
+    monkeypatch.syspath_prepend(str(site))
+    assert wheel in remote.uploaded_extensions()
+
+    # on the environment: the wheel arrived as a transfer named by its digest
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    name = f"wheel:{digest}:{wheel.name}"
+    assert remote._WHEEL.fullmatch(name)
+    for bad in (f"wheel:{digest}:../x.whl", f"wheel:{digest[:10]}:{wheel.name}", "wheel:x:y.whl"):
+        assert not remote._WHEEL.fullmatch(bad)
+    transfers = tmp_path / "env" / "transfers"
+    transfers.mkdir(parents=True)
+    with pytest.raises(ValueError, match="did not arrive intact"):
+        remote.install_extras(transfers, [name])
+    shutil.copyfile(wheel, transfers / digest)
+    if not shutil.which("uv"):
+        pytest.skip("installing needs uv")
+    target = remote.install_extras(transfers, [name])
+    found = subprocess.run(
+        [sys.executable, "-c", "import acme_upload; print(acme_upload.VALUE)"],
+        env={**os.environ, "PYTHONPATH": str(target)},
+        capture_output=True,
+        text=True,
+    )
+    assert found.stdout.strip() == "7", found.stderr
 
 
 def test_remote_tools_include_the_showcase_pipeline():
