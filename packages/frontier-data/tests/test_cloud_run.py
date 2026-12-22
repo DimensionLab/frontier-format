@@ -181,3 +181,74 @@ def test_a_run_whose_environment_ends_keeps_the_checkpoints_it_had(tmp_path, mon
     assert closed["summary"]["error"] == "gone"
     assert sorted(uploaded) == ["last.model_card.json", "last.pt"]
     assert closed["summary"]["files_kept"] == 2
+
+
+def test_a_stopped_run_keeps_its_files_and_ends_killed(tmp_path, monkeypatch):
+    from frontier import _server
+    from frontier_data import remote
+
+    closed: dict[str, Any] = {}
+    uploaded: list[str] = []
+
+    class Client:
+        def __init__(self, base):
+            pass
+
+        def patch_run(self, run_id, **fields):
+            closed.update(fields)
+
+        def upload_artifact(self, run_id, path, name):
+            uploaded.append(name)
+
+    def stopped(request):
+        # the relay stopped the remote job and brought back its checkpoint
+        (tmp_path / "output" / "last.pt").write_bytes(b"weights")
+        raise remote.Stopped("Remote execution cancelled")
+
+    monkeypatch.setattr(_server, "ServerClient", Client)
+    monkeypatch.setattr(remote, "client", stopped)
+    monkeypatch.setenv("FRONTIER_SERVER", "http://server")
+    code = cloud_run.run(
+        {"run_id": "r1", "target": "env_1", "config": "c.json", "output": str(tmp_path / "output")}
+    )
+    assert code == 1
+    assert uploaded == ["last.pt"]
+    assert closed["state"] == "killed"
+    assert closed["summary"]["files_kept"] == 1
+    assert "stopped" in closed["summary"]["error"]
+
+
+def test_a_rollout_store_travels_as_its_archive_and_the_index_comes_last(tmp_path):
+    import threading
+
+    output = tmp_path / "output"
+    store = output / "predictions" / "case0.zarr"
+    for k in range(300):
+        (store / "points").mkdir(parents=True, exist_ok=True)
+        (store / "points" / f"{k}.0").write_bytes(b"chunk")
+    (output / "predictions" / "case0.zarr.tar").write_bytes(b"archive")
+    (output / "predictions" / "case0.scene.json").write_text("{}")
+    (output / "predictions" / "summary.json").write_text("{}")
+    (output / "last.pt").write_bytes(b"weights")
+    (output / "unpacked").mkdir()
+    (output / "unpacked" / "kept.txt").write_text("no archive beside it")
+    files = cloud_run.result_files(output)
+    assert sorted(name for _, name in files) == [
+        "last.pt",
+        "predictions/case0.scene.json",
+        "predictions/case0.zarr.tar",
+        "predictions/summary.json",
+        "unpacked/kept.txt",
+    ]
+
+    order: list[str] = []
+    lock = threading.Lock()
+
+    class Client:
+        def upload_artifact(self, run_id, path, name):
+            with lock:
+                order.append(name)
+
+    done = cloud_run.attach(Client(), "r1", files)
+    assert sorted(done) == sorted(name for _, name in files)
+    assert order[-1] == "predictions/summary.json"

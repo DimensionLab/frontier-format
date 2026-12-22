@@ -797,6 +797,15 @@ RECONNECT_SECS = 2.0
 DOWNLOAD_ATTEMPTS = 6
 #: statuses a proxy or a busy runtime returns for a moment; the request is worth repeating
 TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+#: how long a stopped job's runtime may take to stop its tool and pack what it wrote; past
+#: it the newest snapshot is kept instead. A worker's stop grace has to cover this wait
+#: and the download after it.
+STOP_WAIT_SECS = 90.0
+
+
+class Stopped(KeyboardInterrupt):
+    """The relay was asked to stop (SIGTERM, SIGINT) and has stopped the remote job; what
+    the job wrote until then is in the output directory."""
 
 
 def transient(exc: BaseException) -> bool:
@@ -881,6 +890,11 @@ class Dedicated:
 
     def cancel(self, job: str) -> None:
         self.call("POST", f"/jobs/{job}/cancel")
+
+    def exited(self, job: str) -> bool:
+        """Whether the job's process has ended: its worker reported an exit code. A
+        cancelled job is marked so at once; its process may still be packing its output."""
+        return self.call("GET", f"/jobs/{job}").get("exit_code") is not None
 
     def stream(self, job: str) -> None:
         """Print the records of the remote job's log written since the last call. While
@@ -1027,6 +1041,115 @@ def keep_snapshot(transport: Any, digest: str, output: Path, temporary: Path) ->
         shutil.rmtree(restored, ignore_errors=True)
 
 
+def fetch_result(transport: Any, result: dict[str, Any], temporary: Path, step: str) -> Path:
+    """Download and unpack the result a remote job announced; returns the unpacked folder."""
+    import httpx
+
+    digest = result.get("digest", "")
+    if result.get("protocol") != PROTOCOL or not valid_digest(digest):
+        raise ValueError("Invalid remote result manifest")
+    archive = temporary / "result.tar"
+    progress(step, "Synchronizing remote results")
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        try:
+            transport.download(digest, archive)
+        except httpx.HTTPError as exc:
+            if not transient(exc) or attempt == DOWNLOAD_ATTEMPTS - 1:
+                raise
+            progress(step, "Retrying the download of the results")
+            time.sleep(RECONNECT_SECS * (attempt + 1))
+            continue
+        if digest_file(archive) == digest:
+            break
+        if attempt == DOWNLOAD_ATTEMPTS - 1:
+            raise ValueError("Result checksum mismatch")
+    restored = temporary / "restored"
+    shutil.rmtree(restored, ignore_errors=True)
+    unpack(archive, restored)
+    archive.unlink(missing_ok=True)
+    return restored
+
+
+def restore_result(restored: Path, inputs: list[dict[str, Any]], output: Path) -> int:
+    """Put an unpacked result in place: changed inputs back to their sources, the rest into
+    ``output``. Returns how many output files it held."""
+    changes = restored / ".frontier-input-changes"
+    if changes.exists():
+        for group in changes.iterdir():
+            index = int(group.name)
+            if index < 0 or index >= len(inputs):
+                raise ValueError("Unexpected changed input")
+            item = inputs[index]
+            source = Path(item["path"])
+            for path in group.rglob("*"):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(group)
+                destination = (
+                    source if item["file"] and str(relative) == "file" else source / relative
+                )
+                allowed = source.parent if item["file"] else source
+                if not destination.resolve().is_relative_to(allowed.resolve()):
+                    raise ValueError("Changed input leaves its source root")
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                restore_file(path, destination)
+        shutil.rmtree(changes)
+    return restore_output(restored, output)
+
+
+def stop_job(
+    transport: Any,
+    job: str,
+    keep: Any,
+    collect: Any,
+    wait: float = STOP_WAIT_SECS,
+) -> None:
+    """Stop a remote job and bring back what it wrote. The job's runtime stops its tool and
+    packs the output as the job's result; that result is collected when it comes within
+    ``wait`` seconds, else the newest snapshot the job announced is kept. Never raises: the
+    caller is stopping, and the environment may already be gone."""
+    import httpx
+
+    try:
+        transport.cancel(job)
+    except Exception as exc:  # noqa: BLE001 - gone already: what was kept stays
+        print(f"Stopping remote job {job}: {one_line_of(exc)}", flush=True)
+    stream = getattr(transport, "stream", None)
+    exited = getattr(transport, "exited", None)
+    if stream is not None and exited is not None:
+        print(f"Remote job {job}: stopping, collecting what it wrote", flush=True)
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            with contextlib.suppress(httpx.HTTPError, ValueError):
+                stream(job)
+            try:
+                status = transport.status(job)
+            except httpx.HTTPError as exc:
+                if transient(exc):
+                    time.sleep(RECONNECT_SECS)
+                    continue
+                break  # the environment is gone
+            except RuntimeError:
+                # cancelled, its result not (yet) in its log: wait while the process packs
+                try:
+                    if exited(job):
+                        break
+                except httpx.HTTPError:
+                    break
+                time.sleep(RECONNECT_SECS)
+                continue
+            if status["finished"]:
+                try:
+                    count = collect(status["result"])
+                except (httpx.HTTPError, OSError, ValueError, tarfile.TarError) as exc:
+                    print(f"The stopped job's output could not be kept: {one_line_of(exc)}")
+                    break
+                print(f"Kept the {count} output files of the stopped job", flush=True)
+                return
+            time.sleep(RECONNECT_SECS)
+    keep(final=True)
+
+
 def client(request: dict[str, Any]) -> int:
     import httpx
 
@@ -1057,18 +1180,40 @@ def client(request: dict[str, Any]) -> int:
         transport = Serverless(http) if serverless else Dedicated(http)
         transport.step = request["step"]
         job: str | None = None
+        stopping = threading.Event()
 
         def cancel(_signum: int, _frame: Any) -> None:
-            if job:
-                transport.cancel(job)
-            raise KeyboardInterrupt("Remote execution cancelled")
+            # a second signal waits for the stop the first one started
+            if stopping.is_set():
+                return
+            stopping.set()
+            raise Stopped("Remote execution cancelled")
 
+        kept = {"digest": ""}
+
+        def keep(final: bool = False) -> None:
+            """Download the newest snapshot the job announced, once. A snapshot that
+            cannot be read now is tried again on the next poll; the run's files so far
+            stay in ``output`` whatever happens to the environment later."""
+            digest = getattr(transport, "snapshot", "")
+            if not digest or digest == kept["digest"]:
+                return
+            try:
+                count = keep_snapshot(transport, digest, output, Path(temporary))
+            except (httpx.HTTPError, OSError, ValueError, tarfile.TarError) as exc:
+                if final:
+                    print(f"The last snapshot could not be kept: {one_line_of(exc)}")
+                return
+            kept["digest"] = digest
+            print(f"Kept a copy of the {count} output files so far", flush=True)
+
+        inputs: list[dict[str, Any]] = []
+        record = output / ".remote-job.json"
         previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGTERM, signal.SIGINT)}
         try:
             candidates = paths_in([request["argv"][1:], request.get("context", {})])
             roots = sorted(p for p in candidates if p != output and not p.is_relative_to(output))
             roots = [p for p in roots if not any(p != q and p.is_relative_to(q) for q in roots)]
-            record = output / ".remote-job.json"
             prior = json.loads(record.read_text()) if record.exists() else {}
             # files a job's snapshots put into an output it did not receive are not inputs:
             # staging them would start the job again rather than follow it
@@ -1078,7 +1223,6 @@ def client(request: dict[str, Any]) -> int:
             )
             if staged:
                 roots.append(output)
-            inputs = []
             # what the environment's image offers: an image without the field predates it
             contract = (
                 RUNTIME_CONTRACT
@@ -1146,24 +1290,6 @@ def client(request: dict[str, Any]) -> int:
             print(f"Remote job {job}: queued on {target}", flush=True)
             deadline = time.monotonic() + connection.get("timeout_secs", 3600)
             last_state = ""
-            kept = {"digest": ""}
-
-            def keep(final: bool = False) -> None:
-                """Download the newest snapshot the job announced, once. A snapshot that
-                cannot be read now is tried again on the next poll; the run's files so far
-                stay in ``output`` whatever happens to the environment later."""
-                digest = getattr(transport, "snapshot", "")
-                if not digest or digest == kept["digest"]:
-                    return
-                try:
-                    count = keep_snapshot(transport, digest, output, Path(temporary))
-                except (httpx.HTTPError, OSError, ValueError, tarfile.TarError) as exc:
-                    if final:
-                        print(f"The last snapshot could not be kept: {one_line_of(exc)}")
-                    return
-                kept["digest"] = digest
-                print(f"Kept a copy of the {count} output files so far", flush=True)
-
             try:
                 while time.monotonic() < deadline:
                     try:
@@ -1196,60 +1322,27 @@ def client(request: dict[str, Any]) -> int:
                 keep(final=True)
                 raise
             result = status["result"]
-            digest = result.get("digest", "")
-            if (
-                result.get("protocol") != PROTOCOL
-                or len(digest) != 64
-                or any(c not in "0123456789abcdef" for c in digest)
-            ):
-                raise ValueError("Invalid remote result manifest")
-            archive = Path(temporary) / "result.tar"
-            progress(request["step"], "Synchronizing remote results")
-            for attempt in range(DOWNLOAD_ATTEMPTS):
-                try:
-                    transport.download(digest, archive)
-                except httpx.HTTPError as exc:
-                    if not transient(exc) or attempt == DOWNLOAD_ATTEMPTS - 1:
-                        raise
-                    progress(request["step"], "Retrying the download of the results")
-                    time.sleep(RECONNECT_SECS * (attempt + 1))
-                    continue
-                if digest_file(archive) == digest:
-                    break
-                if attempt == DOWNLOAD_ATTEMPTS - 1:
-                    raise ValueError("Result checksum mismatch")
-            restored = Path(temporary) / "restored"
-            unpack(archive, restored)
-            changes = restored / ".frontier-input-changes"
-            if changes.exists():
-                for group in changes.iterdir():
-                    index = int(group.name)
-                    if index < 0 or index >= len(inputs):
-                        raise ValueError("Unexpected changed input")
-                    item = inputs[index]
-                    source = Path(item["path"])
-                    for path in group.rglob("*"):
-                        if not path.is_file():
-                            continue
-                        relative = path.relative_to(group)
-                        destination = (
-                            source
-                            if item["file"] and str(relative) == "file"
-                            else source / relative
-                        )
-                        allowed = source.parent if item["file"] else source
-                        if not destination.resolve().is_relative_to(allowed.resolve()):
-                            raise ValueError("Changed input leaves its source root")
-                        destination.parent.mkdir(parents=True, exist_ok=True)
-                        restore_file(path, destination)
-                shutil.rmtree(changes)
-            restore_output(restored, output)
+            restore_result(
+                fetch_result(transport, result, Path(temporary), request["step"]), inputs, output
+            )
             log = output / "remote-tool.log"
             streamed = getattr(transport, "streamed", False)
             if log.exists() and not streamed:
                 print(log.read_text(), end="", flush=True)
             record.unlink(missing_ok=True)
             return int(result["exit_code"])
+        except KeyboardInterrupt:
+            stopping.set()
+            if job:
+                # stopped: the job's output so far is the result, and the job ends with it
+
+                def collect(result: dict[str, Any]) -> int:
+                    restored = fetch_result(transport, result, Path(temporary), request["step"])
+                    return restore_result(restored, inputs, output)
+
+                stop_job(transport, job, keep, collect)
+                record.unlink(missing_ok=True)
+            raise
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
@@ -1266,7 +1359,10 @@ def main() -> None:
         print(install_extras(args.root, request), flush=True)
         return
     if args.mode == "worker":
-        result = execute(request, args.root)
+        # a cancelled job stops its tool and still returns what the tool wrote until then
+        stop = threading.Event()
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: stop.set())
+        result = execute(request, args.root, stop)
         print(json.dumps(result), flush=True)
         raise SystemExit(result["exit_code"])
     else:

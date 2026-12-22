@@ -831,3 +831,120 @@ def test_a_restarted_relay_follows_its_job_despite_the_snapshot_files(tmp_path, 
         remote.client(request)
     # the snapshot files are not staged as inputs: the same job is followed, not resubmitted
     assert seen["submitted"] == 1
+
+
+def _stoppable_remote(tmp_path, result_comes: bool):
+    """A remote runtime whose job announces a snapshot of ``last.pt``, is stopped by a
+    signal while it runs, and then (``result_comes``) packs its output as its result."""
+    import signal
+
+    from frontier_data.remote import pack
+
+    def archive_of(name, files):
+        source = tmp_path / name
+        source.mkdir()
+        for path, text in files.items():
+            (source / path).write_text(text)
+        archive = tmp_path / f"{name}.tar"
+        return pack(source, archive), archive
+
+    snapshot, snapshot_tar = archive_of("snapshot", {"last.pt": "weights at epoch 3"})
+    result, result_tar = archive_of(
+        "result", {"last.pt": "weights at epoch 4", "metrics.jsonl": '{"epoch": 4}\n'}
+    )
+    archives = {snapshot: snapshot_tar, result: result_tar}
+    seen = {"polls": 0, "cancelled": [], "handlers": {}}
+
+    class Transport:
+        def __init__(self, http):
+            self.snapshot = ""
+
+        def info(self, digest):
+            return {"protocol": 1, "digest": digest, "exists": True, "runtime_contract": 2}
+
+        def submit(self, payload):
+            return "remote-job-1"
+
+        def status(self, job):
+            seen["polls"] += 1
+            if not seen["cancelled"]:
+                if seen["polls"] == 2:  # `frontier runs stop` reaches the relay
+                    seen["handlers"][signal.SIGTERM](signal.SIGTERM, None)
+                return {"finished": False, "state": "running"}
+            if result_comes and seen["polls"] >= 4:
+                return {
+                    "finished": True,
+                    "result": {"protocol": 1, "digest": result, "exit_code": -15},
+                }
+            raise RuntimeError("Remote job remote-job-1 ended without results: cancelled")
+
+        def stream(self, job):
+            self.snapshot = snapshot
+
+        def exited(self, job):
+            return not result_comes and seen["polls"] >= 4
+
+        def cancel(self, job):
+            seen["cancelled"].append(job)
+
+        def download(self, digest, path):
+            path.write_bytes(archives[digest].read_bytes())
+
+    return Transport, seen
+
+
+@pytest.mark.parametrize("result_comes", [True, False])
+def test_a_stopped_job_brings_back_what_it_wrote(tmp_path, monkeypatch, result_comes):
+    import signal
+
+    from frontier_data import remote
+
+    fake, seen = _stoppable_remote(tmp_path, result_comes)
+    monkeypatch.setattr(remote, "Dedicated", fake)
+    monkeypatch.setattr(remote.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(signal, "signal", lambda sig, fn: seen["handlers"].setdefault(sig, fn))
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"gpu": {"url": "http://127.0.0.1:9999", "token": "t", "overlay": False}}),
+    )
+    output = tmp_path / "local-output"
+    request = {
+        "target": "gpu",
+        "output": str(output),
+        "argv": ["python", "-m", "frontier_train", "learned_solver"],
+        "step": "train",
+    }
+    with pytest.raises(remote.Stopped):
+        remote.client(request)
+    assert seen["cancelled"] == ["remote-job-1"]
+    if result_comes:
+        # the job's runtime stopped the tool and packed the output: the newest files come back
+        assert (output / "last.pt").read_text() == "weights at epoch 4"
+        assert (output / "metrics.jsonl").exists()
+    else:
+        # a runtime that returns nothing leaves the newest snapshot
+        assert (output / "last.pt").read_text() == "weights at epoch 3"
+    assert not (output / ".remote-job.json").exists()
+
+
+def test_a_cancelled_remote_worker_still_returns_its_output(tmp_path, monkeypatch, capsys):
+    import signal
+
+    from frontier_data import remote
+
+    handlers = {}
+    events = []
+
+    def execute(request, root, cancel_event=None):
+        assert cancel_event is not None
+        handlers[signal.SIGTERM](signal.SIGTERM, None)  # the job is cancelled on the pod
+        events.append(cancel_event.is_set())
+        return {"protocol": 1, "digest": "0" * 64, "exit_code": -15}
+
+    monkeypatch.setattr(remote, "execute", execute)
+    monkeypatch.setattr(signal, "signal", lambda sig, fn: handlers.setdefault(sig, fn))
+    monkeypatch.setattr(sys, "argv", ["remote", "worker", "--root", str(tmp_path), "--json", "{}"])
+    with pytest.raises(SystemExit):
+        remote.main()
+    assert events == [True]
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["digest"] == "0" * 64

@@ -6,7 +6,8 @@ The server writes the client's effective config next to the job and queues
 environment through :mod:`frontier_data.remote`, attaches every file the training wrote to
 the run, and marks the run finished or failed. The remote job's output is copied here while
 it runs (after each checkpoint), so a run whose environment ends early is failed with the
-files it had written by then. The environment's connection reaches this
+files it had written by then; a stopped run (a cancelled job) stops the remote job, keeps
+what it wrote and ends as killed. The environment's connection reaches this
 process only when a trusted worker claims the job (``FRONTIER_REMOTE_ENVIRONMENTS``).
 """
 
@@ -20,6 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from frontier_data.board_run import _upload, one_line
+
+#: files attached to the run at the same time: an attachment is one small request each, and
+#: the environment's billing may wait on the last of them
+UPLOAD_WORKERS = 8
+#: attached after every other file: a viewer reads them as the index of what is there
+INDEX_FILES = frozenset({"manifest.json", "summary.json"})
 
 
 def trainer_argv(request: dict[str, Any]) -> list[str]:
@@ -59,6 +66,36 @@ def _summary(
     return summary
 
 
+def result_files(output: Path) -> list[tuple[Path, str]]:
+    """The files of a run's output to attach, under their names in the run. A directory
+    that was also packed beside itself (``case.zarr`` next to ``case.zarr.tar``, the form
+    viewers read) travels as its archive only: a rollout store holds thousands of files."""
+    packed = {path.with_suffix("") for path in output.rglob("*.tar") if path.is_file()}
+    return [
+        (path, str(path.relative_to(output)))
+        for path in sorted(output.rglob("*"))
+        if path.is_file()
+        and path.name != ".remote-job.json"
+        and not any(parent in packed for parent in path.parents)
+    ]
+
+
+def attach(client: Any, run_id: str, files: list[tuple[Path, str]]) -> list[str]:
+    """Attach files to the run, several at once, the index files last."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    first = [f for f in files if f[0].name not in INDEX_FILES]
+    last = [f for f in files if f[0].name in INDEX_FILES]
+    with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
+        batches = [first[i::UPLOAD_WORKERS] for i in range(UPLOAD_WORKERS)]
+        done = [
+            name
+            for names in pool.map(lambda b: _upload(client, run_id, b), batches)
+            for name in names
+        ]
+    return done + _upload(client, run_id, last)
+
+
 def run(request: dict[str, Any]) -> int:
     from frontier._run import _json_safe
     from frontier._server import ServerClient
@@ -70,6 +107,7 @@ def run(request: dict[str, Any]) -> int:
     client = ServerClient(os.environ["FRONTIER_SERVER"])
     client.patch_run(run_id, state="running")
     error = ""
+    stopped = False
     try:
         code = remote.client(
             {
@@ -80,22 +118,25 @@ def run(request: dict[str, Any]) -> int:
                 "context": [],
             }
         )
-    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - the run records why
+    except KeyboardInterrupt:
+        # stopped (`frontier runs stop`, a cancelled job): the relay stopped the remote job
+        # and brought back what it wrote; those files are attached like a result
+        stopped = True
+        error = "stopped before the training finished"
+        print("cloud run stopped; attaching what it wrote so far", flush=True)
+        code = 1
+    except Exception as exc:  # noqa: BLE001 - the run records why
         error = one_line(str(exc)) or type(exc).__name__
         print(f"cloud run failed: {error}", flush=True)
         code = 1
-    files = [
-        (path, str(path.relative_to(output)))
-        for path in sorted(output.rglob("*"))
-        if path.is_file() and path.name != ".remote-job.json"
-    ]
-    uploaded = _upload(client, run_id, files)
+    files = result_files(output)
+    uploaded = attach(client, run_id, files)
     print(f"Attached {len(uploaded)} of {len(files)} files to run {run_id}", flush=True)
     if len(uploaded) != len(files) and not error:
         error = "some result files could not be attached to the run; they stay on the server"
     client.patch_run(
         run_id,
-        state="finished" if code == 0 else "failed",
+        state="killed" if stopped else "finished" if code == 0 else "failed",
         summary=_json_safe(_summary(output, request, code, error, len(uploaded))),
     )
     return code
