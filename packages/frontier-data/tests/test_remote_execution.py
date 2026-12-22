@@ -948,3 +948,69 @@ def test_a_cancelled_remote_worker_still_returns_its_output(tmp_path, monkeypatc
         remote.main()
     assert events == [True]
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["digest"] == "0" * 64
+
+
+def test_snapshots_and_results_are_readable_by_a_server_of_another_user(tmp_path):
+    """frontier-standalone runs the server as `frontier` and jobs as root: a snapshot the
+    job stored private to itself could not be served, and every download of it failed."""
+    import stat
+
+    from frontier_data import remote
+
+    previous = os.umask(0o077)
+    try:
+        output = tmp_path / "output"
+        output.mkdir()
+        (output / "last.pt").write_bytes(b"weights")
+        snapshots = remote.Snapshots(output, tmp_path, {})
+        digest = snapshots.take()
+        assert digest is not None
+        assert stat.S_IMODE((tmp_path / digest).stat().st_mode) & 0o044 == 0o044
+        snapshots.close()
+        result = execute(
+            {
+                "protocol": 1,
+                "inputs": [],
+                "output": "/output",
+                "step": "infer",
+                "argv": ["python", "-m", "frontier_data", "--help"],
+            },
+            tmp_path,
+        )
+        assert stat.S_IMODE((tmp_path / result["digest"]).stat().st_mode) & 0o044 == 0o044
+    finally:
+        os.umask(previous)
+
+
+def test_a_snapshot_that_cannot_be_downloaded_is_reported_once(tmp_path, monkeypatch, capsys):
+    import httpx
+
+    from frontier_data import remote
+
+    fake, seen = _dying_remote(tmp_path, 5, lambda: RuntimeError("relay stopped"))
+
+    class Unreadable(fake):
+        def download(self, digest, path):
+            request = httpx.Request("GET", f"http://runtime/api/v1/compute/transfers/{digest}")
+            raise httpx.HTTPStatusError(
+                "denied", request=request, response=httpx.Response(500, request=request)
+            )
+
+    monkeypatch.setattr(remote, "Dedicated", Unreadable)
+    monkeypatch.setattr(remote.time, "sleep", lambda _s: None)
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"gpu": {"url": "http://127.0.0.1:9999", "token": "t", "overlay": False}}),
+    )
+    request = {
+        "target": "gpu",
+        "output": str(tmp_path / "local-output"),
+        "argv": ["python", "-m", "frontier_train", "learned_solver"],
+        "step": "train",
+    }
+    with pytest.raises(RuntimeError, match="relay stopped"):
+        remote.client(request)
+    out = capsys.readouterr().out
+    # two snapshots were announced: each failure is said once, then the final attempt
+    assert out.count("A snapshot could not be downloaded yet") == 2
+    assert "The last snapshot could not be kept" in out

@@ -176,6 +176,11 @@ def _checkpoint_event(line: str) -> bool:
     return isinstance(event, dict) and event.get("type") == "step.checkpoint"
 
 
+def readable(path: Path) -> None:
+    """Let the runtime's server read a file a job stored for it, whatever the job's umask."""
+    path.chmod(0o644)
+
+
 def one_line_of(exc: BaseException) -> str:
     text = " ".join(str(exc).split())[:300]
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
@@ -259,6 +264,10 @@ class Snapshots:
         handle, name = tempfile.mkstemp(prefix="snapshot-", suffix=".tar", dir=self.root)
         os.close(handle)
         archive = Path(name)
+        # mkstemp makes the file private to the job's user, and the runtime's server may run
+        # as another one (frontier-standalone: the server as `frontier`, jobs as root): it
+        # could not serve the snapshot, and every download of it failed
+        readable(archive)
         try:
             with tarfile.open(archive, "w") as tar:
                 for path in files:
@@ -411,6 +420,7 @@ def execute(
             manifest.write_text(json.dumps(replace(data, reverse)))
         archive = work / "result.tar"
         digest = pack(output, archive)
+        readable(archive)
         archive.replace(root / digest)
         return {"protocol": PROTOCOL, "digest": digest, "exit_code": code}
 
@@ -1189,12 +1199,13 @@ def client(request: dict[str, Any]) -> int:
             stopping.set()
             raise Stopped("Remote execution cancelled")
 
-        kept = {"digest": ""}
+        kept = {"digest": "", "failed": ""}
 
         def keep(final: bool = False) -> None:
             """Download the newest snapshot the job announced, once. A snapshot that
-            cannot be read now is tried again on the next poll; the run's files so far
-            stay in ``output`` whatever happens to the environment later."""
+            cannot be read now is tried again on the next poll (its first failure is
+            reported); the run's files so far stay in ``output`` whatever happens to the
+            environment later."""
             digest = getattr(transport, "snapshot", "")
             if not digest or digest == kept["digest"]:
                 return
@@ -1202,7 +1213,10 @@ def client(request: dict[str, Any]) -> int:
                 count = keep_snapshot(transport, digest, output, Path(temporary))
             except (httpx.HTTPError, OSError, ValueError, tarfile.TarError) as exc:
                 if final:
-                    print(f"The last snapshot could not be kept: {one_line_of(exc)}")
+                    print(f"The last snapshot could not be kept: {one_line_of(exc)}", flush=True)
+                elif kept["failed"] != digest:
+                    kept["failed"] = digest
+                    print(f"A snapshot could not be downloaded yet: {one_line_of(exc)}", flush=True)
                 return
             kept["digest"] = digest
             print(f"Kept a copy of the {count} output files so far", flush=True)
