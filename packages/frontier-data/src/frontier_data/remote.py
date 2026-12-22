@@ -157,6 +157,141 @@ def paths_in(value: Any) -> set[Path]:
     return set()
 
 
+#: seconds between snapshots of a running job's output when no checkpoint event asked for one
+SNAPSHOT_SECS = 900.0
+#: the least time between two snapshots, whatever asks for them
+SNAPSHOT_MIN_SECS = 60.0
+#: what a snapshot leaves out: the log travels as the job's log, changed inputs at the end
+SNAPSHOT_SKIP = frozenset({"remote-tool.log", ".frontier-input-changes", ".remote-job.json"})
+_EVENT_PREFIX = "frontier-event: "
+
+
+def _checkpoint_event(line: str) -> bool:
+    if not line.startswith(_EVENT_PREFIX):
+        return False
+    try:
+        event = json.loads(line[len(_EVENT_PREFIX) :])
+    except ValueError:
+        return False
+    return isinstance(event, dict) and event.get("type") == "step.checkpoint"
+
+
+def one_line_of(exc: BaseException) -> str:
+    text = " ".join(str(exc).split())[:300]
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+class Snapshots:
+    """Copies of a running job's output that its client downloads while the job runs, so
+    checkpoints survive an environment that ends before the job does.
+
+    A snapshot is the whole output directory at one moment (JSON paths mapped back to the
+    owner's), stored like a transfer under its digest and announced in the job's log as
+    ``{"protocol": 1, "snapshot": <digest>}``. One is taken after each checkpoint event of the
+    tool and every :data:`SNAPSHOT_SECS` while the output changes, at most one per
+    :data:`SNAPSHOT_MIN_SECS`. The two newest are kept: the client may still be reading the
+    one before. Snapshots are taken on a thread and never fail the job."""
+
+    def __init__(self, output: Path, root: Path, reverse: dict[str, str]) -> None:
+        self.output = output
+        self.root = root
+        self.reverse = reverse
+        self.kept: list[str] = []
+        self.signature: tuple[Any, ...] = ()
+        self.last = time.monotonic()
+        self.wanted = threading.Event()
+        self.closed = threading.Event()
+        self.lock = threading.Lock()
+        #: the tool's lines and the announcements share stdout, a line at a time
+        self.out = threading.Lock()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def echo(self, line: str) -> None:
+        with self.out:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    def after(self, line: str) -> None:
+        if _checkpoint_event(line):
+            self.wanted.set()
+
+    def close(self) -> None:
+        """Stop taking snapshots and remove the stored ones: the job's result replaces them."""
+        self.closed.set()
+        self.wanted.set()
+        self.thread.join()
+        with self.lock:
+            for digest in self.kept:
+                (self.root / digest).unlink(missing_ok=True)
+            self.kept.clear()
+
+    def _loop(self) -> None:
+        while not self.closed.is_set():
+            asked = self.wanted.wait(timeout=SNAPSHOT_SECS)
+            if self.closed.is_set():
+                return
+            wait = self.last + SNAPSHOT_MIN_SECS - time.monotonic()
+            if wait > 0 and self.closed.wait(wait):
+                return
+            self.wanted.clear()
+            try:
+                self.take(force=asked)
+            except Exception as exc:  # noqa: BLE001 - a file being written; the next one counts
+                self.echo(f"Snapshot of the output skipped: {one_line_of(exc)}\n")
+
+    def _files(self) -> list[Path]:
+        return [
+            path
+            for path in sorted(self.output.rglob("*"))
+            if path.is_file()
+            and not path.is_symlink()
+            and path.relative_to(self.output).parts[0] not in SNAPSHOT_SKIP
+        ]
+
+    def take(self, force: bool = True) -> str | None:
+        """Store a snapshot and announce it; None when the output did not change."""
+        self.last = time.monotonic()
+        files = self._files()
+        signature = tuple((str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in files)
+        if not files or (signature == self.signature and not force):
+            return None
+        handle, name = tempfile.mkstemp(prefix="snapshot-", suffix=".tar", dir=self.root)
+        os.close(handle)
+        archive = Path(name)
+        try:
+            with tarfile.open(archive, "w") as tar:
+                for path in files:
+                    info = tarfile.TarInfo(str(path.relative_to(self.output)))
+                    info.mode = 0o644
+                    if path.suffix != ".json":
+                        # streamed: a checkpoint may be larger than the memory to spare
+                        info.size = path.stat().st_size
+                        with path.open("rb") as stream:
+                            tar.addfile(info, stream)
+                        continue
+                    data = path.read_bytes()
+                    with contextlib.suppress(ValueError, UnicodeError):
+                        data = json.dumps(replace(json.loads(data), self.reverse)).encode()
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            digest = digest_file(archive)
+            archive.replace(self.root / digest)
+        finally:
+            archive.unlink(missing_ok=True)
+        self.signature = signature
+        with self.lock:
+            if self.closed.is_set():
+                (self.root / digest).unlink(missing_ok=True)
+                return None
+            if digest not in self.kept:
+                self.kept.append(digest)
+            while len(self.kept) > 2:
+                (self.root / self.kept.pop(0)).unlink(missing_ok=True)
+        self.echo(json.dumps({"protocol": PROTOCOL, "snapshot": digest}) + "\n")
+        return digest
+
+
 def execute(
     request: dict[str, Any], root: Path, cancel_event: threading.Event | None = None
 ) -> dict[str, Any]:
@@ -248,13 +383,16 @@ def execute(
             threading.Thread(target=watch_cancel, daemon=True).start()
         assert proc.stdout is not None
         reverse = {v: k for k, v in mappings.items()}
+        snapshots = Snapshots(output, root, reverse)
         with (output / "remote-tool.log").open("w") as log:
             for line in proc.stdout:
                 line = replace(line, reverse)
-                print(line, end="", flush=True)
+                snapshots.echo(line)
                 log.write(line)
+                snapshots.after(line)
         code = proc.wait()
         finished.set()
+        snapshots.close()
         for index, item in enumerate(request["inputs"]):
             directory = work / f"input-{index}"
             for path in directory.rglob("*"):
@@ -680,6 +818,8 @@ class Dedicated:
         #: the next log record of the remote job to print, and whether any was printed
         self.log_offset = 0
         self.streamed = False
+        #: the newest snapshot of the job's output its log announced
+        self.snapshot = ""
 
     def call(self, method: str, path: str, **kwargs: Any) -> Any:
         response = self.http.request(method, "/api/v1" + path, **kwargs)
@@ -729,7 +869,11 @@ class Dedicated:
                 result = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(result, dict) and result.get("protocol") == PROTOCOL:
+            if (
+                isinstance(result, dict)
+                and result.get("protocol") == PROTOCOL
+                and "snapshot" not in result
+            ):
                 return {"finished": True, "result": result}
         # the runtime's own words: without them a failure there cannot be understood here
         tail = "\n".join(response.text.strip().splitlines()[-25:])[-3000:]
@@ -753,6 +897,11 @@ class Dedicated:
             for line in [row.get("text", ""), *row.get("more", [])]:
                 if not line.startswith('{"protocol"'):
                     print(line, flush=True)
+                    continue
+                with contextlib.suppress(ValueError):
+                    announced = json.loads(line)
+                    if isinstance(announced, dict) and valid_digest(announced.get("snapshot")):
+                        self.snapshot = announced["snapshot"]
             self.streamed = True
         self.log_offset = int(page.get("offset", self.log_offset)) + len(rows)
 
@@ -841,6 +990,43 @@ class Serverless:
                 stream.write(base64.b64decode(chunk["data"], validate=True))
 
 
+def valid_digest(value: Any) -> bool:
+    return (
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def restore_output(restored: Path, output: Path) -> int:
+    """Move the files of an unpacked result or snapshot into ``output``; returns how many."""
+    count = 0
+    for path in sorted(restored.rglob("*")):
+        destination = output / path.relative_to(restored)
+        if path.is_file():
+            if not destination.resolve().is_relative_to(output.resolve()):
+                raise ValueError("Result destination leaves the job output directory")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            restore_file(path, destination)
+            count += 1
+    return count
+
+
+def keep_snapshot(transport: Any, digest: str, output: Path, temporary: Path) -> int:
+    """Download a snapshot the remote job announced and put its files into ``output``.
+    Returns how many files it held. Raises like a download."""
+    archive = temporary / "snapshot.tar"
+    transport.download(digest, archive)
+    if digest_file(archive) != digest:
+        raise ValueError("Snapshot checksum mismatch")
+    restored = temporary / "snapshot"
+    shutil.rmtree(restored, ignore_errors=True)
+    try:
+        unpack(archive, restored)
+        return restore_output(restored, output)
+    finally:
+        archive.unlink(missing_ok=True)
+        shutil.rmtree(restored, ignore_errors=True)
+
+
 def client(request: dict[str, Any]) -> int:
     import httpx
 
@@ -882,7 +1068,15 @@ def client(request: dict[str, Any]) -> int:
             candidates = paths_in([request["argv"][1:], request.get("context", {})])
             roots = sorted(p for p in candidates if p != output and not p.is_relative_to(output))
             roots = [p for p in roots if not any(p != q and p.is_relative_to(q) for q in roots)]
-            if any(p.is_file() and p.name != ".remote-job.json" for p in output.rglob("*")):
+            record = output / ".remote-job.json"
+            prior = json.loads(record.read_text()) if record.exists() else {}
+            # files a job's snapshots put into an output it did not receive are not inputs:
+            # staging them would start the job again rather than follow it
+            resumed = prior.get("target") == target and prior.get("output_staged") is False
+            staged = not resumed and any(
+                p.is_file() and p.name != ".remote-job.json" for p in output.rglob("*")
+            )
+            if staged:
                 roots.append(output)
             inputs = []
             # what the environment's image offers: an image without the field predates it
@@ -932,46 +1126,75 @@ def client(request: dict[str, Any]) -> int:
                 stale = stale_image(contract, packages is not None, payload.get("extras", []))
                 if stale:
                     raise ValueError(stale)
-            record = output / ".remote-job.json"
             fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-            prior = json.loads(record.read_text()) if record.exists() else {}
             if prior.get("fingerprint") == fingerprint and prior.get("target") == target:
                 job = prior["job"]
             else:
                 job = transport.submit(payload)
                 record.write_text(
-                    json.dumps({"job": job, "target": target, "fingerprint": fingerprint})
+                    json.dumps(
+                        {
+                            "job": job,
+                            "target": target,
+                            "fingerprint": fingerprint,
+                            "output_staged": staged,
+                        }
+                    )
                 )
             if not isinstance(job, str) or not job:
                 raise ValueError("Remote runtime did not return a valid job identifier")
             print(f"Remote job {job}: queued on {target}", flush=True)
             deadline = time.monotonic() + connection.get("timeout_secs", 3600)
             last_state = ""
-            while time.monotonic() < deadline:
+            kept = {"digest": ""}
+
+            def keep(final: bool = False) -> None:
+                """Download the newest snapshot the job announced, once. A snapshot that
+                cannot be read now is tried again on the next poll; the run's files so far
+                stay in ``output`` whatever happens to the environment later."""
+                digest = getattr(transport, "snapshot", "")
+                if not digest or digest == kept["digest"]:
+                    return
                 try:
-                    status = transport.status(job)
-                except httpx.HTTPError as exc:
-                    # a dropped connection or a proxy's 5xx does not end a job that may
-                    # have run for hours: keep polling until the deadline
-                    if not transient(exc):
-                        raise
-                    progress(request["step"], "Reconnecting to remote job")
-                    time.sleep(RECONNECT_SECS)
-                    continue
-                if status.get("state") != last_state:
-                    last_state = status.get("state", "")
-                    progress(request["step"], f"Remote job: {last_state or 'synchronizing'}")
-                stream = getattr(transport, "stream", None)
-                if stream is not None:
-                    # a log that cannot be read now is read on the next poll, or at the end
-                    with contextlib.suppress(httpx.HTTPError, ValueError):
-                        stream(job)
-                if status["finished"]:
-                    break
-                time.sleep(2)
-            else:
-                transport.cancel(job)
-                raise TimeoutError("Remote job timed out")
+                    count = keep_snapshot(transport, digest, output, Path(temporary))
+                except (httpx.HTTPError, OSError, ValueError, tarfile.TarError) as exc:
+                    if final:
+                        print(f"The last snapshot could not be kept: {one_line_of(exc)}")
+                    return
+                kept["digest"] = digest
+                print(f"Kept a copy of the {count} output files so far", flush=True)
+
+            try:
+                while time.monotonic() < deadline:
+                    try:
+                        status = transport.status(job)
+                    except httpx.HTTPError as exc:
+                        # a dropped connection or a proxy's 5xx does not end a job that may
+                        # have run for hours: keep polling until the deadline
+                        if not transient(exc):
+                            raise
+                        progress(request["step"], "Reconnecting to remote job")
+                        time.sleep(RECONNECT_SECS)
+                        continue
+                    if status.get("state") != last_state:
+                        last_state = status.get("state", "")
+                        progress(request["step"], f"Remote job: {last_state or 'synchronizing'}")
+                    stream = getattr(transport, "stream", None)
+                    if stream is not None:
+                        # a log that cannot be read now is read on the next poll, or at the end
+                        with contextlib.suppress(httpx.HTTPError, ValueError):
+                            stream(job)
+                    if status["finished"]:
+                        break
+                    keep()
+                    time.sleep(2)
+                else:
+                    transport.cancel(job)
+                    raise TimeoutError("Remote job timed out")
+            except Exception:
+                # the job or its environment is gone: what its snapshots hold is the result
+                keep(final=True)
+                raise
             result = status["result"]
             digest = result.get("digest", "")
             if (
@@ -1020,13 +1243,7 @@ def client(request: dict[str, Any]) -> int:
                         destination.parent.mkdir(parents=True, exist_ok=True)
                         restore_file(path, destination)
                 shutil.rmtree(changes)
-            for path in restored.rglob("*"):
-                destination = output / path.relative_to(restored)
-                if path.is_file():
-                    if not destination.resolve().is_relative_to(output.resolve()):
-                        raise ValueError("Result destination leaves the job output directory")
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    restore_file(path, destination)
+            restore_output(restored, output)
             log = output / "remote-tool.log"
             streamed = getattr(transport, "streamed", False)
             if log.exists() and not streamed:

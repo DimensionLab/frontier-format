@@ -98,3 +98,86 @@ def test_a_failed_remote_run_is_marked_failed(tmp_path, monkeypatch):
     assert code == 1
     assert closed["state"] == "failed"
     assert "ended without results" in closed["summary"]["error"]
+
+
+def test_a_run_whose_environment_ends_keeps_the_checkpoints_it_had(tmp_path, monkeypatch):
+    import httpx
+
+    from frontier import _server
+    from frontier_data import remote
+    from frontier_data.remote import pack
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "last.pt").write_bytes(b"trained weights")
+    (snapshot / "last.model_card.json").write_text("{}")
+    archive = tmp_path / "snapshot.tar"
+    digest = pack(snapshot, archive)
+    polls = []
+    closed: dict[str, Any] = {}
+    uploaded: list[str] = []
+
+    class Client:
+        def __init__(self, base):
+            pass
+
+        def patch_run(self, run_id, **fields):
+            closed.update(fields)
+
+        def upload_artifact(self, run_id, path, name):
+            uploaded.append(name)
+
+    class Pod:
+        """Trains, announces a snapshot after its checkpoint, then its lifetime ends."""
+
+        def __init__(self, http):
+            self.snapshot = ""
+
+        def info(self, digest):
+            return {"protocol": 1, "digest": digest, "exists": True, "runtime_contract": 2}
+
+        def submit(self, payload):
+            return "job-1"
+
+        def status(self, job):
+            polls.append(job)
+            if len(polls) > 3:  # the environment is gone: its proxy answers 404
+                request = httpx.Request("GET", "http://pod/api/v1/jobs/job-1")
+                raise httpx.HTTPStatusError("gone", request=request, response=httpx.Response(404))
+            return {"finished": False, "state": "running"}
+
+        def stream(self, job):
+            if len(polls) >= 2:
+                self.snapshot = digest
+
+        def cancel(self, job):
+            pass
+
+        def download(self, wanted, path):
+            assert wanted == digest
+            path.write_bytes(archive.read_bytes())
+
+    monkeypatch.setattr(_server, "ServerClient", Client)
+    monkeypatch.setattr(remote, "Dedicated", Pod)
+    monkeypatch.setattr(remote.time, "sleep", lambda _s: None)
+    monkeypatch.setenv("FRONTIER_SERVER", "http://server")
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"env_1": {"url": "http://pod", "token": "t", "overlay": False}}),
+    )
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    code = cloud_run.run(
+        {
+            "run_id": "r1",
+            "target": "env_1",
+            "task": "learned_solver",
+            "config": str(config),
+            "output": str(tmp_path / "output"),
+        }
+    )
+    assert code == 1
+    assert closed["state"] == "failed"
+    assert closed["summary"]["error"] == "gone"
+    assert sorted(uploaded) == ["last.model_card.json", "last.pt"]
+    assert closed["summary"]["files_kept"] == 2

@@ -674,3 +674,160 @@ def test_an_image_too_old_for_extensions_is_refused_before_the_job_starts():
     # named extras are what every image installs
     assert stale_image(1, False, ["physicsnemo"]) is None
     assert stale_image(RUNTIME_CONTRACT, False, [nedo]) is None
+
+
+def test_snapshots_hold_the_output_with_owner_paths_and_the_two_newest_are_kept(tmp_path, capsys):
+    from frontier_data.remote import Snapshots
+
+    output = tmp_path / "work/output"
+    output.mkdir(parents=True)
+    root = tmp_path / "transfers"
+    root.mkdir()
+    (output / "last.pt").write_bytes(b"step 1")
+    (output / "card.json").write_text(json.dumps({"path": str(output / "last.pt")}))
+    (output / "remote-tool.log").write_text("log")
+    snapshots = Snapshots(output, root, {str(output): "/owner/output"})
+    first = snapshots.take()
+    assert first is not None
+    unpack(root / first, tmp_path / "first")
+    assert sorted(p.name for p in (tmp_path / "first").iterdir()) == ["card.json", "last.pt"]
+    assert json.loads((tmp_path / "first/card.json").read_text()) == {
+        "path": "/owner/output/last.pt"
+    }
+    assert snapshots.take(force=False) is None  # nothing changed
+    digests: list[str | None] = [first]
+    for step in (2, 3):
+        (output / "last.pt").write_bytes(f"step {step}".encode())
+        digests.append(snapshots.take())
+    assert not (root / digests[0]).exists()
+    assert (root / digests[1]).exists() and (root / digests[2]).exists()
+    announced = [
+        json.loads(line)["snapshot"]
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith('{"protocol"')
+    ]
+    assert announced == digests
+    snapshots.close()  # the job's result replaces them
+    assert not any(p.name in digests for p in root.iterdir())
+
+
+def test_a_checkpoint_event_asks_for_a_snapshot(tmp_path, monkeypatch):
+    from frontier_data import remote
+
+    monkeypatch.setattr(remote, "SNAPSHOT_MIN_SECS", 0.0)
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "last.pt").write_bytes(b"weights")
+    snapshots = remote.Snapshots(output, tmp_path, {})
+    snapshots.after("epoch 1 done\n")
+    assert not snapshots.wanted.is_set()
+    snapshots.after('frontier-event: {"type":"step.checkpoint","data":{"name":"last.pt"}}\n')
+    for _ in range(200):
+        if snapshots.kept:
+            break
+        import time
+
+        time.sleep(0.01)
+    assert len(snapshots.kept) == 1
+    snapshots.close()
+
+
+def _dying_remote(tmp_path, polls_before_loss, loss):
+    """A remote runtime whose job writes ``last.pt`` twice, announcing a snapshot after
+    each, and is then lost (``loss`` is raised by every later status call)."""
+    from frontier_data.remote import pack
+
+    archives = {}
+    for step in (1, 2):
+        source = tmp_path / f"remote-snapshot-{step}"
+        source.mkdir()
+        (source / "last.pt").write_bytes(f"weights after step {step}".encode())
+        (source / "metrics.jsonl").write_text(f'{{"step": {step}}}\n')
+        archive = tmp_path / f"snapshot-{step}.tar"
+        archives[pack(source, archive)] = archive
+    digests = list(archives)
+    seen = {"polls": 0, "submitted": 0}
+
+    class Transport:
+        def __init__(self, http):
+            self.snapshot = ""
+
+        def info(self, digest):
+            return {"protocol": 1, "digest": digest, "exists": True, "runtime_contract": 2}
+
+        def submit(self, payload):
+            seen["submitted"] += 1
+            return "remote-job-1"
+
+        def status(self, job):
+            seen["polls"] += 1
+            if seen["polls"] > polls_before_loss:
+                raise loss()
+            return {"finished": False, "state": "running"}
+
+        def stream(self, job):
+            self.snapshot = digests[min(seen["polls"], len(digests)) - 1]
+
+        def cancel(self, job):
+            pass
+
+        def download(self, digest, path):
+            path.write_bytes(archives[digest].read_bytes())
+
+    return Transport, seen
+
+
+def test_a_lost_remote_job_leaves_the_files_of_its_last_snapshot(tmp_path, monkeypatch):
+    import httpx
+
+    from frontier_data import remote
+
+    def gone():
+        request = httpx.Request("GET", "http://runtime/api/v1/jobs/remote-job-1")
+        return httpx.HTTPStatusError("gone", request=request, response=httpx.Response(404))
+
+    fake, seen = _dying_remote(tmp_path, 2, gone)
+    monkeypatch.setattr(remote, "Dedicated", fake)
+    monkeypatch.setattr(remote.time, "sleep", lambda _s: None)
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"gpu": {"url": "http://127.0.0.1:9999", "token": "t", "overlay": False}}),
+    )
+    output = tmp_path / "local-output"
+    request = {
+        "target": "gpu",
+        "output": str(output),
+        "argv": ["python", "-m", "frontier_train", "learned_solver"],
+        "step": "train",
+    }
+    with pytest.raises(httpx.HTTPStatusError):
+        remote.client(request)
+    assert (output / "last.pt").read_bytes() == b"weights after step 2"
+    assert (output / "metrics.jsonl").read_text() == '{"step": 2}\n'
+
+
+def test_a_restarted_relay_follows_its_job_despite_the_snapshot_files(tmp_path, monkeypatch):
+    from frontier_data import remote
+
+    fake, seen = _dying_remote(tmp_path, 1, lambda: RuntimeError("relay stopped"))
+    monkeypatch.setattr(remote, "Dedicated", fake)
+    monkeypatch.setattr(remote.time, "sleep", lambda _s: None)
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"gpu": {"url": "http://127.0.0.1:9999", "token": "t", "overlay": False}}),
+    )
+    output = tmp_path / "local-output"
+    request = {
+        "target": "gpu",
+        "output": str(output),
+        "argv": ["python", "-m", "frontier_train", "learned_solver"],
+        "step": "train",
+    }
+    with pytest.raises(RuntimeError, match="relay stopped"):
+        remote.client(request)
+    assert (output / "last.pt").exists()
+    seen["polls"] = 0
+    with pytest.raises(RuntimeError, match="relay stopped"):
+        remote.client(request)
+    # the snapshot files are not staged as inputs: the same job is followed, not resubmitted
+    assert seen["submitted"] == 1

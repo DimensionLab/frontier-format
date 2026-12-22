@@ -4,7 +4,9 @@
 The server writes the client's effective config next to the job and queues
 ``python -m frontier_data.cloud_run --json <request>``. This module trains on the
 environment through :mod:`frontier_data.remote`, attaches every file the training wrote to
-the run, and marks the run finished or failed. The environment's connection reaches this
+the run, and marks the run finished or failed. The remote job's output is copied here while
+it runs (after each checkpoint), so a run whose environment ends early is failed with the
+files it had written by then. The environment's connection reaches this
 process only when a trusted worker claims the job (``FRONTIER_REMOTE_ENVIRONMENTS``).
 """
 
@@ -35,7 +37,9 @@ def trainer_argv(request: dict[str, Any]) -> list[str]:
     return argv
 
 
-def _summary(output: Path, request: dict[str, Any], code: int, error: str) -> dict[str, Any]:
+def _summary(
+    output: Path, request: dict[str, Any], code: int, error: str, attached: int = 0
+) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     written = output / "summary.json"
     if written.is_file():
@@ -49,6 +53,9 @@ def _summary(output: Path, request: dict[str, Any], code: int, error: str) -> di
         summary["usd_per_hour"] = request["usd_per_hour"]
     if error:
         summary["error"] = error
+    if code != 0:
+        # a run that failed on the environment keeps what its snapshots brought back
+        summary["files_kept"] = attached
     return summary
 
 
@@ -89,7 +96,7 @@ def run(request: dict[str, Any]) -> int:
     client.patch_run(
         run_id,
         state="finished" if code == 0 else "failed",
-        summary=_json_safe(_summary(output, request, code, error)),
+        summary=_json_safe(_summary(output, request, code, error, len(uploaded))),
     )
     return code
 
