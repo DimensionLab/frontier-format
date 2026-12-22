@@ -654,6 +654,25 @@ def worker_command(
     return ["bash", "-c", "\n".join(lines)]
 
 
+#: seconds between polls of a remote job that cannot be reached, and download attempts
+RECONNECT_SECS = 2.0
+DOWNLOAD_ATTEMPTS = 6
+#: statuses a proxy or a busy runtime returns for a moment; the request is worth repeating
+TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+def transient(exc: BaseException) -> bool:
+    """Whether a failed request to a remote runtime is worth repeating: the connection
+    dropped, or a proxy in front of it answered with a passing error."""
+    import httpx
+
+    if isinstance(exc, httpx.TransportError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in TRANSIENT_STATUS
+    return False
+
+
 class Dedicated:
     def __init__(self, http: Any) -> None:
         self.http = http
@@ -931,9 +950,13 @@ def client(request: dict[str, Any]) -> int:
             while time.monotonic() < deadline:
                 try:
                     status = transport.status(job)
-                except httpx.TransportError:
+                except httpx.HTTPError as exc:
+                    # a dropped connection or a proxy's 5xx does not end a job that may
+                    # have run for hours: keep polling until the deadline
+                    if not transient(exc):
+                        raise
                     progress(request["step"], "Reconnecting to remote job")
-                    time.sleep(2)
+                    time.sleep(RECONNECT_SECS)
                     continue
                 if status.get("state") != last_state:
                     last_state = status.get("state", "")
@@ -959,9 +982,19 @@ def client(request: dict[str, Any]) -> int:
                 raise ValueError("Invalid remote result manifest")
             archive = Path(temporary) / "result.tar"
             progress(request["step"], "Synchronizing remote results")
-            transport.download(digest, archive)
-            if digest_file(archive) != digest:
-                raise ValueError("Result checksum mismatch")
+            for attempt in range(DOWNLOAD_ATTEMPTS):
+                try:
+                    transport.download(digest, archive)
+                except httpx.HTTPError as exc:
+                    if not transient(exc) or attempt == DOWNLOAD_ATTEMPTS - 1:
+                        raise
+                    progress(request["step"], "Retrying the download of the results")
+                    time.sleep(RECONNECT_SECS * (attempt + 1))
+                    continue
+                if digest_file(archive) == digest:
+                    break
+                if attempt == DOWNLOAD_ATTEMPTS - 1:
+                    raise ValueError("Result checksum mismatch")
             restored = Path(temporary) / "restored"
             unpack(archive, restored)
             changes = restored / ".frontier-input-changes"

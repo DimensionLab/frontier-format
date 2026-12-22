@@ -141,6 +141,86 @@ def test_client_synchronizes_before_returning_and_cancels_on_signal(tmp_path, mo
     assert cancelled == ["remote-job-1"]
 
 
+def test_client_rides_out_a_proxy_5xx_and_fails_on_a_client_error(tmp_path, monkeypatch):
+    import httpx
+
+    from frontier_data import remote
+
+    result_dir = tmp_path / "remote-output"
+    result_dir.mkdir()
+    (result_dir / "model.pt").write_bytes(b"weights")
+    archive = tmp_path / "result.tar"
+    digest = pack(result_dir, archive)
+    failures = {"status": [502, 502], "download": [503]}
+
+    def fail(kind):
+        code = failures[kind].pop(0)
+        request = httpx.Request("GET", "http://runtime/x")
+        raise httpx.HTTPStatusError("bad", request=request, response=httpx.Response(code))
+
+    class Transport:
+        def __init__(self, http):
+            pass
+
+        def info(self, digest):
+            return {"protocol": 1, "digest": digest, "exists": True, "runtime_contract": 2}
+
+        def submit(self, payload):
+            return "remote-job-1"
+
+        def status(self, job):
+            if failures["status"]:
+                fail("status")
+            return {"finished": True, "result": {"protocol": 1, "digest": digest, "exit_code": 0}}
+
+        def cancel(self, job):
+            pass
+
+        def download(self, digest, path):
+            if failures["download"]:
+                fail("download")
+            path.write_bytes(archive.read_bytes())
+
+    monkeypatch.setattr(remote, "Dedicated", Transport)
+    monkeypatch.setattr(remote, "RECONNECT_SECS", 0.0)
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"gpu": {"url": "http://127.0.0.1:9999", "token": "t", "overlay": False}}),
+    )
+    request = {
+        "target": "gpu",
+        "output": str(tmp_path / "local-output"),
+        "argv": ["python", "-m", "frontier_data", "--help"],
+        "step": "train",
+    }
+    assert remote.client(request) == 0
+    assert (tmp_path / "local-output/model.pt").read_bytes() == b"weights"
+    assert failures == {"status": [], "download": []}
+
+    # a client error is not passing: it ends the run at once
+    failures["status"] = [403]
+    (tmp_path / "local-output/model.pt").unlink()
+    (tmp_path / "local-output/.remote-job.json").unlink(missing_ok=True)
+    with pytest.raises(httpx.HTTPStatusError):
+        remote.client(request)
+
+
+def test_transient_errors_are_connection_drops_and_passing_statuses():
+    import httpx
+
+    from frontier_data.remote import transient
+
+    request = httpx.Request("GET", "http://runtime/x")
+
+    def status(code):
+        return httpx.HTTPStatusError("x", request=request, response=httpx.Response(code))
+
+    assert transient(httpx.ConnectError("refused"))
+    assert all(transient(status(c)) for c in (429, 500, 502, 503, 504))
+    assert not any(transient(status(c)) for c in (400, 401, 403, 404, 409))
+    assert not transient(ValueError("x"))
+
+
 def test_serverless_cancellation_terminates_tool_process(tmp_path):
     import threading
 
