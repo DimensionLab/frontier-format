@@ -1051,6 +1051,152 @@ def keep_snapshot(transport: Any, digest: str, output: Path, temporary: Path) ->
         shutil.rmtree(restored, ignore_errors=True)
 
 
+#: what an environment's diagnostics are kept as in the job's output (attached to its run)
+DIAGNOSTICS_FILE = "environment-diagnostics.json"
+#: how long the probe job of a diagnosis may take
+PROBE_SECS = 60.0
+#: Runs on the environment with the interpreter of its image (the sent code may be gone with
+#: a restarted container): what the container knows of its own start, memory and GPU.
+PROBE = r"""
+import json, os, subprocess, time
+def read(path, limit=4000):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()[-limit:]
+    except OSError as exc:
+        return f"unreadable: {exc}"
+def run(*argv):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=20).stdout[-4000:]
+    except Exception as exc:
+        return f"failed: {exc}"
+up = float(read("/proc/uptime").split()[0]) if os.path.exists("/proc/uptime") else None
+ticks = os.sysconf("SC_CLK_TCK")
+try:
+    start = int(read("/proc/1/stat").rsplit(")", 1)[1].split()[19]) / ticks
+except Exception:
+    start = None
+work = os.environ.get("FRONTIER_WORKDIR", "/workspace")
+def listing(root):
+    out = []
+    for base, dirs, files in os.walk(root):
+        if base.count(os.sep) - root.count(os.sep) >= 2:
+            dirs[:] = []
+        for name in files[:20]:
+            path = os.path.join(base, name)
+            try:
+                out.append([path, os.path.getsize(path), int(os.path.getmtime(path))])
+            except OSError:
+                pass
+        if len(out) > 200:
+            break
+    return out
+print("frontier-diagnostics: " + json.dumps({
+    "now": int(time.time()),
+    "host_uptime_s": up,
+    "container_started_s_ago": None if up is None or start is None else round(up - start),
+    "memory_events": read("/sys/fs/cgroup/memory.events"),
+    "memory_max": read("/sys/fs/cgroup/memory.max"),
+    "memory_peak": read("/sys/fs/cgroup/memory.peak"),
+    "memory_v1_oom": read("/sys/fs/cgroup/memory/memory.oom_control"),
+    "meminfo": read("/proc/meminfo", 600),
+    "processes": run("ps", "-eo", "pid,etimes,rss,args", "--sort=-rss"),
+    "gpu": run("nvidia-smi", "--query-gpu=name,memory.used,memory.total,temperature.gpu",
+               "--format=csv"),
+    "kernel_log": run("dmesg", "--ctime"),
+    "max_uptime_s": os.environ.get("FRONTIER_ENVIRONMENT_MAX_UPTIME_S"),
+    "workdir": listing(work),
+}))
+"""
+
+
+def lost(exc: BaseException) -> bool:
+    """Whether the remote job is gone while the relay follows it: its runtime no longer
+    knows it (404), or no longer answers."""
+    import httpx
+
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 404
+    return isinstance(exc, httpx.TransportError)
+
+
+def diagnose(transport: Any, job: str, wait: float = PROBE_SECS) -> dict[str, Any]:
+    """What an environment says about itself and the job: its server (start, jobs), the
+    job's record, and a probe job's view of the container (uptime, out-of-memory kills,
+    GPU, processes, files). Each part that cannot be had says why."""
+    call = getattr(transport, "call", None)
+    if call is None:
+        return {"error": "this runtime is not a dedicated environment"}
+    found: dict[str, Any] = {}
+
+    def ask(key: str, path: str, **kwargs: Any) -> Any:
+        try:
+            found[key] = call("GET", path, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - a diagnosis records what it cannot reach
+            found[key] = {"error": one_line_of(exc)}
+        return found[key]
+
+    ask("server", "/server")
+    ask("job", f"/jobs/{job}")
+    ask("jobs", "/jobs", params={"limit": 20})
+    if isinstance(found["server"], dict) and "error" in found["server"]:
+        return found  # nothing answers: no probe can run
+    try:
+        probe = call(
+            "POST",
+            "/jobs",
+            json={
+                "name": "Remote: diagnostics",
+                "backend": "local",
+                "command": [
+                    "bash",
+                    "-c",
+                    'exec "$(command -v python3 || command -v python)" -c "$0"',
+                    PROBE,
+                ],
+            },
+        )["id"]
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            state = call("GET", f"/jobs/{probe}").get("state")
+            if state in {"succeeded", "failed", "cancelled"}:
+                break
+            time.sleep(RECONNECT_SECS)
+        response = transport.http.get(f"/api/v1/jobs/{probe}/log")
+        response.raise_for_status()
+        for line in response.text.splitlines():
+            if line.startswith("frontier-diagnostics: "):
+                found["container"] = json.loads(line[len("frontier-diagnostics: ") :])
+                break
+        else:
+            found["container"] = {
+                "error": "the probe printed nothing",
+                "log": response.text[-3000:],
+            }
+    except Exception as exc:  # noqa: BLE001 - a diagnosis records what it cannot reach
+        found["container"] = {"error": one_line_of(exc)}
+    return found
+
+
+def record_diagnostics(transport: Any, job: str, output: Path, reason: str) -> None:
+    """Keep what the environment says about itself in the job's output, so the run that
+    lost its job carries the evidence. Never raises."""
+    try:
+        found = diagnose(transport, job)
+        found["reason"] = reason
+        found["recorded_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        (output / DIAGNOSTICS_FILE).write_text(json.dumps(found, indent=2, default=str))
+        container = found.get("container") or {}
+        print(
+            f"Kept the environment's diagnostics ({DIAGNOSTICS_FILE}): "
+            f"container started {container.get('container_started_s_ago', '?')} s ago, "
+            f"memory events {str(container.get('memory_events', '?')).split()!r}",
+            flush=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - the run's own failure is what matters
+        print(f"The environment's diagnostics could not be kept: {one_line_of(exc)}", flush=True)
+
+
 def fetch_result(transport: Any, result: dict[str, Any], temporary: Path, step: str) -> Path:
     """Download and unpack the result a remote job announced; returns the unpacked folder."""
     import httpx
@@ -1329,11 +1475,15 @@ def client(request: dict[str, Any]) -> int:
                     keep()
                     time.sleep(2)
                 else:
+                    # the environment's lifetime is about to end: what it says goes first
+                    record_diagnostics(transport, job, output, "the remote job timed out")
                     transport.cancel(job)
                     raise TimeoutError("Remote job timed out")
-            except Exception:
+            except Exception as exc:
                 # the job or its environment is gone: what its snapshots hold is the result
                 keep(final=True)
+                if lost(exc):
+                    record_diagnostics(transport, job, output, one_line_of(exc))
                 raise
             result = status["result"]
             restore_result(

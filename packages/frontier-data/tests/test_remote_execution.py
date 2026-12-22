@@ -1014,3 +1014,82 @@ def test_a_snapshot_that_cannot_be_downloaded_is_reported_once(tmp_path, monkeyp
     # two snapshots were announced: each failure is said once, then the final attempt
     assert out.count("A snapshot could not be downloaded yet") == 2
     assert "The last snapshot could not be kept" in out
+
+
+def test_a_lost_job_leaves_the_environments_diagnostics_in_its_output(tmp_path, monkeypatch):
+    import httpx
+
+    from frontier_data import remote
+
+    def gone():
+        request = httpx.Request("GET", "http://runtime/api/v1/jobs/remote-job-1")
+        return httpx.HTTPStatusError("gone", request=request, response=httpx.Response(404))
+
+    fake, _ = _dying_remote(tmp_path, 2, gone)
+    submitted = []
+
+    class Restarted(fake):
+        """The environment's server answers, but no longer knows the job: it restarted."""
+
+        def __init__(self, http):
+            super().__init__(http)
+            self.http = self
+
+        def call(self, method, path, **kwargs):
+            if method == "POST":
+                submitted.append(kwargs["json"]["command"])
+                return {"id": "probe-1"}
+            if path == "/server":
+                return {"started_at": "2026-12-22T21:50:00Z"}
+            if path == "/jobs/remote-job-1":
+                raise gone()
+            if path == "/jobs":
+                return []
+            return {"state": "succeeded"}
+
+        def get(self, path):
+            assert path == "/api/v1/jobs/probe-1/log"
+            line = json.dumps({"container_started_s_ago": 240, "memory_events": "oom_kill 1"})
+            request = httpx.Request("GET", "http://runtime" + path)
+            return httpx.Response(200, text=f"frontier-diagnostics: {line}\n", request=request)
+
+    monkeypatch.setattr(remote, "Dedicated", Restarted)
+    monkeypatch.setattr(remote.time, "sleep", lambda _s: None)
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"gpu": {"url": "http://127.0.0.1:9999", "token": "t", "overlay": False}}),
+    )
+    output = tmp_path / "local-output"
+    request = {
+        "target": "gpu",
+        "output": str(output),
+        "argv": ["python", "-m", "frontier_train", "learned_solver"],
+        "step": "train",
+    }
+    with pytest.raises(httpx.HTTPStatusError):
+        remote.client(request)
+    found = json.loads((output / remote.DIAGNOSTICS_FILE).read_text())
+    assert found["server"] == {"started_at": "2026-12-22T21:50:00Z"}
+    assert "404" in found["job"]["error"] or "gone" in found["job"]["error"]
+    assert found["container"] == {"container_started_s_ago": 240, "memory_events": "oom_kill 1"}
+    assert "gone" in found["reason"]
+    # the probe uses the image's interpreter, not the sent code a restart may have lost
+    assert submitted[0][:2] == ["bash", "-c"] and "frontier-diagnostics" in submitted[0][-1]
+    # the snapshot is kept as before
+    assert (output / "last.pt").read_bytes() == b"weights after step 2"
+
+
+def test_an_environment_that_is_gone_still_leaves_what_could_be_learned(tmp_path):
+    import httpx
+
+    from frontier_data import remote
+
+    class Gone:
+        def call(self, method, path, **kwargs):
+            request = httpx.Request(method, "http://runtime" + path)
+            raise httpx.ConnectError("no route", request=request)
+
+    remote.record_diagnostics(Gone(), "remote-job-1", tmp_path, "lost")
+    found = json.loads((tmp_path / remote.DIAGNOSTICS_FILE).read_text())
+    assert "ConnectError" in found["server"]["error"]
+    assert "container" not in found  # no probe without a server

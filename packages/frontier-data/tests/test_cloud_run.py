@@ -179,8 +179,13 @@ def test_a_run_whose_environment_ends_keeps_the_checkpoints_it_had(tmp_path, mon
     assert code == 1
     assert closed["state"] == "failed"
     assert closed["summary"]["error"] == "gone"
-    assert sorted(uploaded) == ["last.model_card.json", "last.pt"]
-    assert closed["summary"]["files_kept"] == 2
+    # the checkpoints, and what the environment could say about itself
+    assert sorted(uploaded) == [
+        "environment-diagnostics.json",
+        "last.model_card.json",
+        "last.pt",
+    ]
+    assert closed["summary"]["files_kept"] == 3
 
 
 def test_a_stopped_run_keeps_its_files_and_ends_killed(tmp_path, monkeypatch):
