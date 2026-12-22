@@ -29,7 +29,8 @@ pub use dataset::{Dataset, DatasetManifest, SampleEntry};
 pub use error::{Error, Result};
 pub use ids::{ArtifactId, DatasetId, JobId, ProjectId, RunId};
 pub use job::{
-    Job, JobSpec, JobState, JobStatusUpdate, MODEL_FILES_ENV, ModelFile, Mount, Resources,
+    Job, JobSpec, JobState, JobStatusUpdate, MODEL_FILES_ENV, ModelFile, Mount, REMOTE_TARGETS_ENV,
+    Resources,
 };
 pub use node::{GpuInfo, HeartbeatResponse, NodeInfo};
 pub use plugin::{Plugin, PluginKind, PluginManifest};

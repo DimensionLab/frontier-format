@@ -84,6 +84,11 @@ pub struct NodeInfo {
     /// How many new jobs the worker can take right now (0 = just a liveness ping).
     #[serde(default = "default_capacity")]
     pub capacity: u32,
+    /// How many relay jobs ([`JobSpec::is_relay`](crate::JobSpec::is_relay)) it can take
+    /// besides `capacity`. `None`: relays take from `capacity` like any job (a worker that
+    /// predates this field, or one that runs a single job).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_capacity: Option<u32>,
     #[serde(default)]
     pub running_jobs: Vec<crate::ids::JobId>,
     #[serde(default)]

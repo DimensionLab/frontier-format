@@ -170,7 +170,17 @@ fn default_backend() -> String {
     "local".to_string()
 }
 
+/// The variable that names the cloud environments a job hands its work to.
+pub const REMOTE_TARGETS_ENV: &str = "FRONTIER_REMOTE_TARGETS";
+
 impl JobSpec {
+    /// A job that hands its work to cloud environments and follows it (a cloud run, the
+    /// GPU part of a field study or a pipeline). It waits on the network and computes
+    /// nothing where it runs, so workers count it apart from the jobs that compute.
+    pub fn is_relay(&self) -> bool {
+        self.env.contains_key(REMOTE_TARGETS_ENV)
+    }
+
     pub fn new(name: impl Into<String>, command: Vec<String>) -> Self {
         Self {
             id: JobId::new(),
