@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tarfile
+from pathlib import Path
 
 import pytest
 
@@ -472,6 +473,78 @@ def test_uploaded_extension_wheels_are_listed_and_installed_by_digest(tmp_path, 
     assert found.stdout.strip() == "7", found.stderr
 
 
+def _extension_wheel(folder: Path, name: str, requires: list[str]) -> Path:
+    import zipfile
+
+    module, info = name.replace("-", "_"), f"{name.replace('-', '_')}-0.1.0.dist-info"
+    folder.mkdir(parents=True, exist_ok=True)
+    wheel = folder / f"{module}-0.1.0-py3-none-any.whl"
+    needs = "".join(f"Requires-Dist: {r}\n" for r in requires)
+    files = {
+        f"{module}/__init__.py": "VALUE = 7\n",
+        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: 0.1.0\n{needs}",
+        f"{info}/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    with zipfile.ZipFile(wheel, "w") as z:
+        for path, text in files.items():
+            z.writestr(path, text)
+        z.writestr(f"{info}/RECORD", "".join(f"{f},,\n" for f in [*files, f"{info}/RECORD"]))
+    return wheel
+
+
+def test_an_extension_the_environment_cannot_install_does_not_stop_the_job(
+    tmp_path, monkeypatch, capsys
+):
+    """A job carries all extensions of its server. One that this image cannot satisfy is left
+    out and named; the others, also one that needs another extension, are installed."""
+    import hashlib
+    import shutil
+
+    from frontier_data import remote
+
+    if not shutil.which("uv"):
+        pytest.skip("installing needs uv")
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    transfers = tmp_path / "env" / "transfers"
+    transfers.mkdir(parents=True)
+
+    def carried(name: str, requires: list[str]) -> str:
+        wheel = _extension_wheel(tmp_path / "wheels", name, requires)
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        shutil.copyfile(wheel, transfers / digest)
+        return f"wheel:{digest}:{wheel.name}"
+
+    child = carried("acme-child", ["acme-parent"])
+    parent = carried("acme-parent", [])
+    newer = carried("acme-newer", ["packaging>=9999"])
+    target = remote.install_extras(transfers, [child, newer, parent])
+    assert (target / "acme_child").is_dir()
+    assert (target / "acme_parent").is_dir()
+    assert not (target / "acme_newer").exists()
+    out = capsys.readouterr()
+    assert "acme_newer-0.1.0-py3-none-any.whl is left out" in out.err
+    assert "9999" in out.err
+    assert "left out" not in out.out
+    # without the extension that does not fit, the same folder serves the job
+    assert remote.install_extras(transfers, [child, parent]) == target
+
+
+def test_a_failure_that_is_no_conflict_still_stops_the_job(tmp_path, monkeypatch):
+    """An unreachable index or git host says nothing about the extension, so no extension is
+    dropped for it."""
+    import subprocess
+
+    from frontier_data import remote
+
+    failed = subprocess.CompletedProcess([], 1, "", "error: Failed to fetch: connection reset")
+    monkeypatch.setattr(remote.shutil, "which", lambda _: "uv")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: failed)
+    name = f"acme @ git+https://example.org/acme/acme.git@{'0' * 40}"
+    (tmp_path / "transfers").mkdir()
+    with pytest.raises(ValueError, match="connection reset"):
+        remote.install_extras(tmp_path / "transfers", [name])
+
+
 def test_remote_tools_include_the_showcase_pipeline():
     from frontier_data.remote import REMOTE_TOOLS
 
@@ -515,6 +588,13 @@ def test_render_extra_pins_blender():
     assert len(blender["sha256"]) == 64
     command = worker_command("/r", {"argv": []}, "abc", ["render"])[2]
     assert 'export PATH="$extra/bin:$PATH"' in command
+
+
+def test_video_extra_is_a_library_without_a_renderer():
+    from frontier_data.remote import EXTRAS, TOOLS
+
+    assert [spec.split(">")[0] for spec in EXTRAS["video"]] == ["imageio-ffmpeg"]
+    assert "video" not in TOOLS  # the renderer's folder keeps its key and stays baked
 
 
 def test_hard_links_of_a_versioned_dataset_travel_as_regular_files(tmp_path):
@@ -1093,3 +1173,164 @@ def test_an_environment_that_is_gone_still_leaves_what_could_be_learned(tmp_path
     found = json.loads((tmp_path / remote.DIAGNOSTICS_FILE).read_text())
     assert "ConnectError" in found["server"]["error"]
     assert "container" not in found  # no probe without a server
+
+
+def _restarting_remote(tmp_path, down_polls: int, back: bool = True):
+    """A dedicated runtime whose server stops answering anything after the first poll (the
+    pod's proxy answers 404 for every path) for ``down_polls`` polls, then answers again
+    with the exit its supervisor recorded, and the job finishes."""
+    import httpx
+
+    from frontier_data.remote import pack
+
+    result_dir = tmp_path / "remote-result"
+    result_dir.mkdir()
+    (result_dir / "last.pt").write_bytes(b"final weights")
+    archive = tmp_path / "result.tar"
+    digest = pack(result_dir, archive)
+    seen = {"polls": 0, "server_asks": 0}
+    import time as clock
+
+    exit_event = {
+        "at": clock.strftime("%Y-%m-%dT%H:%M:%SZ", clock.gmtime()),
+        "process": "server",
+        "status": 137,
+        "signal": 9,
+        "uptime_s": 13000,
+        "memory": {"events": {"oom": 1, "oom_kill": 1}},
+    }
+
+    old_event = {**exit_event, "at": "2026-12-01T00:00:00Z", "status": 1, "signal": None}
+
+    def proxy_404(path):
+        request = httpx.Request("GET", "https://pod.example/api/v1" + path)
+        return httpx.HTTPStatusError("404", request=request, response=httpx.Response(404))
+
+    class Transport:
+        def __init__(self, http):
+            self.snapshot = ""
+            self.http = self
+
+        def down(self):
+            return 1 < seen["polls"] <= 1 + down_polls or (not back and seen["polls"] > 1)
+
+        def info(self, digest_):
+            return {"protocol": 1, "digest": digest_, "exists": True, "runtime_contract": 2}
+
+        def submit(self, payload):
+            return "remote-job-1"
+
+        def call(self, method, path, **kwargs):
+            if path == "/server":
+                seen["server_asks"] += 1
+                if self.down():
+                    raise proxy_404(path)
+                # an exit from a day before does not belong to this outage
+                return {"boot_id": "b2", "supervisor": [old_event, exit_event]}
+            if method == "POST":
+                return {"id": "probe-1"}
+            raise proxy_404(path)
+
+        def get(self, path):
+            raise proxy_404(path)
+
+        def status(self, job):
+            seen["polls"] += 1
+            if self.down():
+                raise proxy_404(f"/jobs/{job}")
+            if seen["polls"] < 3 + down_polls:
+                return {"finished": False, "state": "running"}
+            return {
+                "finished": True,
+                "result": {"protocol": 1, "digest": digest, "exit_code": 0},
+            }
+
+        def cancel(self, job):
+            pass
+
+        def download(self, digest_, path):
+            path.write_bytes(archive.read_bytes())
+
+    return Transport, seen
+
+
+def _relay_request(tmp_path, monkeypatch, fake):
+    from frontier_data import remote
+
+    monkeypatch.setattr(remote, "Dedicated", fake)
+    monkeypatch.setattr(remote.time, "sleep", lambda _s: None)
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"gpu": {"url": "http://127.0.0.1:9999", "token": "t", "overlay": False}}),
+    )
+    return {
+        "target": "gpu",
+        "output": str(tmp_path / "local-output"),
+        "argv": ["python", "-m", "frontier_train", "learned_solver"],
+        "step": "train",
+    }
+
+
+def test_a_job_outlives_its_server_being_down_and_the_exit_is_kept(tmp_path, monkeypatch, capsys):
+    from frontier_data import remote
+
+    fake, seen = _restarting_remote(tmp_path, down_polls=5)
+    request = _relay_request(tmp_path, monkeypatch, fake)
+    assert remote.client(request) == 0
+    output = Path(request["output"])
+    assert (output / "last.pt").read_bytes() == b"final weights"
+    out = capsys.readouterr().out
+    assert "The environment's server answered again after" in out
+    assert "the server exited with status 137 (signal 9) after 13000 s" in out
+    assert "out-of-memory kills in the container: 1" in out
+    assert "status 1 " not in out
+    [outage] = json.loads((output / remote.EVENTS_FILE).read_text())["outages"]
+    assert outage["server"]["supervisor"][-1]["signal"] == 9
+    # a lost-job diagnosis was not needed: the job was never lost
+    assert not (output / remote.DIAGNOSTICS_FILE).exists()
+
+
+def test_a_server_that_does_not_come_back_loses_the_job_after_the_outage_limit(
+    tmp_path, monkeypatch
+):
+    import httpx
+
+    from frontier_data import remote
+
+    clock = {"now": 0.0}
+    monkeypatch.setattr(remote.time, "monotonic", lambda: clock["now"])
+
+    fake, seen = _restarting_remote(tmp_path, down_polls=0, back=False)
+    request = _relay_request(tmp_path, monkeypatch, fake)
+
+    def sleep(seconds):
+        clock["now"] += 60
+
+    monkeypatch.setattr(remote.time, "sleep", sleep)
+    with pytest.raises(httpx.HTTPStatusError):
+        remote.client(request)
+    # it waited out the limit, polling, and no longer
+    assert remote.OUTAGE_SECS / 60 <= seen["polls"] <= remote.OUTAGE_SECS / 60 + 3
+    assert (Path(request["output"]) / remote.DIAGNOSTICS_FILE).exists()
+
+
+def test_a_single_stray_404_for_the_job_does_not_lose_it(tmp_path, monkeypatch):
+    """The pod's proxy once answered 404 for the job while the server behind it answered
+    the next request: one such answer is not a lost job."""
+    import httpx
+
+    from frontier_data import remote
+
+    fake, seen = _restarting_remote(tmp_path, down_polls=0)
+
+    class Flaky(fake):
+        def status(self, job):
+            if seen["polls"] == 1:
+                seen["polls"] += 1
+                request = httpx.Request("GET", "https://pod.example/api/v1/x")
+                raise httpx.HTTPStatusError("404", request=request, response=httpx.Response(404))
+            return super().status(job)
+
+    request = _relay_request(tmp_path, monkeypatch, Flaky)
+    assert remote.client(request) == 0
+    assert (Path(request["output"]) / "last.pt").read_bytes() == b"final weights"

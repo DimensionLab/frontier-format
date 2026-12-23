@@ -9,3 +9,4 @@ Public, normative documents for the open parts of Frontier.
 - [Model package format](model-package.md)
 - [Datasets hub catalog](hub-catalog.md)
 - [Connector plugins](connectors.md)
+- [Framework interface](frameworks.md): physics-AI frameworks as extensions

@@ -20,7 +20,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 API_VERSIONS: dict[str, str] = dict.fromkeys(
     (
@@ -39,6 +39,7 @@ API_VERSIONS: dict[str, str] = dict.fromkeys(
         "dashboards",
         "solvers",
         "problems",
+        "frameworks",
     ),
     "1.0.0",
 )
@@ -58,6 +59,8 @@ ENTRY_POINT_APIS = {
     # Learned-solver architectures, and physics problems defined by an energy they minimise.
     "frontier.solvers": "solvers",
     "frontier.problems": "problems",
+    # Physics-AI frameworks: a `framework.toml` and the lifecycle of `frontier.frameworks`.
+    "frontier.frameworks": "frameworks",
 }
 #: The plugin kind (``plugin.toml`` ``kind``) of each entry-point family.
 FAMILY_KINDS: dict[str, str] = {
@@ -76,6 +79,7 @@ FAMILY_KINDS: dict[str, str] = {
     "dashboards": "dashboard",
     "solvers": "solver",
     "problems": "problem",
+    "frameworks": "framework",
 }
 log = logging.getLogger("frontier.plugins")
 

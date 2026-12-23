@@ -48,6 +48,7 @@ expanding dependency ranges; private imports do not become stable public interfa
 | `data_adapters` | `frontier.data_adapters`   |
 | `solvers`       | `frontier.solvers`         |
 | `problems`      | `frontier.problems`        |
+| `frameworks`    | `frontier.frameworks`      |
 
 These interfaces currently expose API `1.0.0`. Declare every interface the plugin
 requires or provides under `[api]`, using PEP 440 version ranges. Unknown required
@@ -94,6 +95,29 @@ solvers = ">=1,<2"         # problems = ">=1,<2" for a problem package
 
 Both groups expose API `1.0.0`. The interfaces themselves are documented in the
 `frontier.solvers` module of the Frontier SDK.
+
+## Physics-AI frameworks
+
+Requires `frontier-plugins>=1.7,<2`. A `frontier.frameworks` entry point names the import
+package that holds a `framework.toml`, by the framework's id. The file describes the
+framework (identity, licence, runtime, capabilities, environment, example catalogue) and is
+read without importing the package; the lifecycle it points at is implemented against
+`frontier.frameworks` of the Frontier SDK, in Python or JAX, or by a Julia or other program
+over the process protocol.
+
+```toml
+# plugin.toml
+kind = "framework"
+
+[api]
+frameworks = ">=1,<2"
+
+[frameworks]
+acme = "frontier_acme"
+```
+
+The interface is specified in `docs/spec/frameworks.md`; the guide is "Bring a framework to
+Frontier".
 
 ## Installing from a repository and community extensions
 

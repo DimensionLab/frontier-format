@@ -468,6 +468,8 @@ EXTRAS: dict[str, list[str]] = {
     "articulated": ["newton>=1.9"],
     # a renderer, not a library: see TOOLS
     "render": [],
+    # ffmpeg with libx264 in a wheel, to encode rendered frames where they are
+    "video": ["imageio-ffmpeg>=0.5,<1"],
 }
 
 #: Programs an extra adds, downloaded from a fixed URL and checked against a fixed SHA-256,
@@ -496,6 +498,8 @@ _EXTENSION = re.compile(
 _WHEEL = re.compile(r"wheel:([0-9a-f]{64}):([A-Za-z0-9][A-Za-z0-9._+-]*\.whl)")
 #: A package the installer's dry run would add: `name==version` or `name @ url`.
 _PLANNED = re.compile(r"^\s*\+\s+(\S+==\S+|\S+ @ \S+)\s*$", re.M)
+#: What the installer says when requirements contradict each other or cannot be met.
+_CONFLICT = "No solution found"
 
 
 def installed_extensions() -> list[str]:
@@ -696,15 +700,36 @@ def install_extras(root: Path, names: list[str]) -> Path:
             return target
         pins: list[str] = []
         base: list[str] = []
+        planned = ""
+        left_out: dict[str, str] = {}
         if specs:
             uv = shutil.which("uv")
             if not uv:
                 raise ValueError("Installing extras needs uv on the runtime image")
             base = [uv, "pip", "install", "--python", sys.executable]
             plan = subprocess.run([*base, "--dry-run", *specs], capture_output=True, text=True)
+            planned = plan.stdout + plan.stderr
             if plan.returncode != 0:
-                raise ValueError(f"Cannot resolve the extras: {plan.stderr.strip()[-800:]}")
-            pins = _PLANNED.findall(plan.stdout + plan.stderr)
+                carried = {n: n for n in extensions}
+                carried |= dict(zip([m.group(0) for m in wheels], wheel_paths, strict=True))
+                fixed = [s for s in specs if s not in carried.values()]
+                left_out = _unresolvable(base, fixed, carried, plan.stderr)
+                if not left_out:
+                    raise ValueError(f"Cannot resolve the extras: {plan.stderr.strip()[-800:]}")
+        if left_out:
+            for name, why in left_out.items():
+                shown = name.split(":")[2] if _WHEEL.fullmatch(name) else name.split(" @")[0]
+                # stderr: the last line of stdout is the folder the job reads
+                print(
+                    f"The extension {shown} is left out of this job, this environment cannot "
+                    f"install it: {why}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            # a folder of its own, so a later image that can install them starts clean
+            return install_extras(root, [n for n in names if n not in left_out])
+        if specs:
+            pins = _PLANNED.findall(planned)
             # the wheels themselves, not whatever the plan printed for them
             own = {_wheel_name(Path(w).name) for w in wheel_paths}
             pins = [
@@ -728,6 +753,45 @@ def install_extras(root: Path, names: list[str]) -> Path:
                 raise ValueError(f"Cannot install the extras: {installed.stderr.strip()[-800:]}")
         done.write_text(json.dumps({"extras": sorted(names), "installed": pins}, indent=1))
     return target
+
+
+def _unresolvable(
+    base: list[str], fixed: list[str], carried: dict[str, str], error: str
+) -> dict[str, str]:
+    """The extensions this environment cannot install, with the resolver's reason.
+
+    A job carries every extension of its server, also those its run does not use, so one
+    whose requirements this image cannot meet must not stop the others. ``fixed`` are the
+    extras the job names, which have to resolve; ``carried`` maps an extension's name in
+    the job to its requirement. Extensions are added one at a time until none more fits, so
+    one that needs another is tried again once that one is in. Empty when the failure is not
+    a conflict between requirements (a network or git error), or the named extras fail."""
+    import subprocess
+
+    def conflict(specs: list[str]) -> str:
+        plan = subprocess.run([*base, "--dry-run", *specs], capture_output=True, text=True)
+        if plan.returncode == 0:
+            return ""
+        if _CONFLICT not in plan.stderr:
+            raise ValueError(f"Cannot resolve the extras: {plan.stderr.strip()[-800:]}")
+        return " ".join(plan.stderr.split())[-400:]
+
+    if _CONFLICT not in error or not carried or (fixed and conflict(fixed)):
+        return {}
+    kept: list[str] = []
+    waiting = dict(carried)
+    while True:
+        reasons: dict[str, str] = {}
+        for name, spec in waiting.items():
+            if why := conflict([*fixed, *kept, spec]):
+                reasons[name] = why
+            else:
+                kept.append(spec)
+        if len(reasons) == len(waiting):
+            return reasons
+        if not reasons:
+            return {}
+        waiting = {n: carried[n] for n in reasons}
 
 
 def install_tool(target: Path, tool: dict[str, Any]) -> Path:
@@ -815,6 +879,12 @@ def worker_command(
 
 #: seconds between polls of a remote job that cannot be reached, and download attempts
 RECONNECT_SECS = 2.0
+#: how long a relay waits for an environment whose server stopped answering altogether (a
+#: proxy's 404 for every path, ``frontier-standalone`` starting the server again) before the
+#: job counts as lost. A job that its server no longer knows is lost at once.
+OUTAGE_SECS = 900.0
+#: polls in a row on which a server that answers must not know a job before it is lost
+LOST_CONFIRMATIONS = 3
 DOWNLOAD_ATTEMPTS = 6
 #: statuses a proxy or a busy runtime returns for a moment; the request is worth repeating
 TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -1229,6 +1299,8 @@ def keep_snapshot(transport: Any, digest: str, output: Path, temporary: Path) ->
 
 #: what an environment's diagnostics are kept as in the job's output (attached to its run)
 DIAGNOSTICS_FILE = "environment-diagnostics.json"
+#: the environment's outages a job survived (its server stopped and came back)
+EVENTS_FILE = "environment-events.json"
 #: how long the probe job of a diagnosis may take
 PROBE_SECS = 60.0
 #: Runs on the environment with the interpreter of its image (the sent code may be gone with
@@ -1281,9 +1353,106 @@ print("frontier-diagnostics: " + json.dumps({
                "--format=csv"),
     "kernel_log": run("dmesg", "--ctime"),
     "max_uptime_s": os.environ.get("FRONTIER_ENVIRONMENT_MAX_UPTIME_S"),
+    # what frontier-standalone recorded about exits of the server and the worker
+    "supervisor_events": read(os.path.join(".frontier-standalone", "events.jsonl"), 8000),
     "workdir": listing(work),
 }))
 """
+
+
+def answered_by(exc: BaseException) -> dict[str, Any]:
+    """Who gave an error answer: its body and the headers that name a proxy. The Frontier
+    server answers JSON (``{"error": ...}``); a provider's proxy, when nothing listens behind
+    it, answers a page of its own."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return {}
+    try:
+        body = response.text[:300]
+    except Exception:  # noqa: BLE001 - a streamed body that was not read
+        body = ""
+    headers = {
+        k: v
+        for k, v in response.headers.items()
+        if k.lower() in {"server", "content-type", "via", "cf-ray", "x-runpod-proxy"}
+    }
+    return {"body": body, "headers": headers}
+
+
+def answering(transport: Any) -> bool:
+    """Whether the environment's server answers at all, about anything: a 404 for the job
+    from a server that answers means the job is gone; from one that does not (the pod's
+    proxy answers for it), that the server is down for now."""
+    call = getattr(transport, "call", None)
+    if call is None:
+        return True
+    try:
+        call("GET", "/server")
+    except Exception:  # noqa: BLE001 - any failure is an answer to the question
+        return False
+    return True
+
+
+def _epoch(stamp: Any) -> float:
+    """Seconds since the epoch of an ISO time ``...Z``; 0 for anything else."""
+    import calendar
+
+    try:
+        return float(calendar.timegm(time.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ")))
+    except ValueError:
+        return 0.0
+
+
+def describe_exit(event: dict[str, Any]) -> str:
+    """One line for an exit the environment's supervisor recorded."""
+    text = f"the {event.get('process', 'process')} exited with status {event.get('status', '?')}"
+    if event.get("signal"):
+        text += f" (signal {event['signal']})"
+    if event.get("uptime_s") is not None:
+        text += f" after {event['uptime_s']} s"
+    counters = (event.get("memory") or {}).get("events") or {}
+    if counters.get("oom_kill"):
+        text += f"; out-of-memory kills in the container: {counters['oom_kill']}"
+    return text
+
+
+def note_outage(transport: Any, output: Path, seconds: float) -> None:
+    """The environment's server answers again after ``seconds``: say what its supervisor
+    recorded about the exit and keep it in :data:`EVENTS_FILE` of the output. Never raises."""
+    found: dict[str, Any] = {}
+    try:
+        found = transport.call("GET", "/server") or {}
+    except Exception as exc:  # noqa: BLE001 - the job goes on; this is only the record
+        found = {"error": one_line_of(exc)}
+    exits = found.get("supervisor") if isinstance(found, dict) else None
+    # the exits during this outage (the two clocks may differ by a little)
+    since = time.time() - seconds - 120
+    recent = [
+        e
+        for e in (exits if isinstance(exits, list) else [])
+        if isinstance(e, dict) and _epoch(e.get("at")) >= since
+    ]
+    if recent:
+        said = "; its supervisor recorded that " + "; then ".join(map(describe_exit, recent))
+    elif isinstance(exits, list):
+        said = "; its supervisor recorded no exit: the server kept running, the way to it failed"
+    else:
+        said = ""
+    print(f"The environment's server answered again after {seconds:.0f} s{said}", flush=True)
+    try:
+        path = output / EVENTS_FILE
+        held = json.loads(path.read_text()) if path.exists() else {}
+        outages = held.get("outages", []) if isinstance(held, dict) else []
+        outages.append(
+            {
+                "recovered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "seconds": round(seconds),
+                "server": found,
+            }
+        )
+        path.write_text(json.dumps({"outages": outages[-20:]}, indent=2, default=str))
+    except (OSError, ValueError) as exc:
+        print(f"The outage could not be recorded: {one_line_of(exc)}", flush=True)
 
 
 def lost(exc: BaseException) -> bool:
@@ -1309,7 +1478,7 @@ def diagnose(transport: Any, job: str, wait: float = PROBE_SECS) -> dict[str, An
         try:
             found[key] = call("GET", path, **kwargs)
         except Exception as exc:  # noqa: BLE001 - a diagnosis records what it cannot reach
-            found[key] = {"error": one_line_of(exc)}
+            found[key] = {"error": one_line_of(exc), **answered_by(exc)}
         return found[key]
 
     ask("server", "/server")
@@ -1363,10 +1532,17 @@ def record_diagnostics(transport: Any, job: str, output: Path, reason: str) -> N
         found["recorded_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         (output / DIAGNOSTICS_FILE).write_text(json.dumps(found, indent=2, default=str))
         container = found.get("container") or {}
+        server = found.get("server")
+        exits = (server.get("supervisor") if isinstance(server, dict) else None) or []
         print(
             f"Kept the environment's diagnostics ({DIAGNOSTICS_FILE}): "
             f"container started {container.get('container_started_s_ago', '?')} s ago, "
-            f"memory events {str(container.get('memory_events', '?')).split()!r}",
+            f"memory events {str(container.get('memory_events', '?')).split()!r}"
+            + (
+                f"; its supervisor recorded that {describe_exit(exits[-1])}"
+                if exits and isinstance(exits[-1], dict)
+                else ""
+            ),
             flush=True,
         )
     except Exception as exc:  # noqa: BLE001 - the run's own failure is what matters
@@ -1643,18 +1819,53 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
             print(f"Remote job {job}: queued on {target}", flush=True)
             deadline = time.monotonic() + connection.get("timeout_secs", 3600)
             last_state = ""
+            #: since when the environment's server has not answered, while it does not
+            outage: float | None = None
+            #: whether the server answered nothing at all during it (not only a proxy's 5xx)
+            silent = False
+            #: polls in a row that the answering server said it does not know the job
+            missing = 0
             try:
                 while time.monotonic() < deadline:
                     try:
                         status = transport.status(job)
                     except httpx.HTTPError as exc:
                         # a dropped connection or a proxy's 5xx does not end a job that may
-                        # have run for hours: keep polling until the deadline
+                        # have run for hours: keep polling until the deadline. Nor does a
+                        # server that answers nothing at all for a while (it is started
+                        # again on the environment, and the job runs on meanwhile).
                         if not transient(exc):
-                            raise
+                            if not lost(exc):
+                                raise
+                            if answering(transport):
+                                # the server answers and does not know the job; a proxy's
+                                # stray 404 is not repeated, a lost job is
+                                missing += 1
+                                if missing >= LOST_CONFIRMATIONS:
+                                    raise
+                                time.sleep(RECONNECT_SECS)
+                                continue
+                            if outage is not None and time.monotonic() - outage > OUTAGE_SECS:
+                                raise
+                            if not silent:
+                                print(
+                                    "The environment's server does not answer "
+                                    f"({one_line_of(exc)}; answer {answered_by(exc)}); "
+                                    f"waiting up to {OUTAGE_SECS / 60:.0f} min for it",
+                                    flush=True,
+                                )
+                            silent = True
+                        if outage is None:
+                            outage = time.monotonic()
                         progress(request["step"], "Reconnecting to remote job")
                         time.sleep(RECONNECT_SECS)
                         continue
+                    missing = 0
+                    if outage is not None:
+                        down = time.monotonic() - outage
+                        if silent or down >= 10 * RECONNECT_SECS:
+                            note_outage(transport, output, down)
+                        outage, silent = None, False
                     if status.get("state") != last_state:
                         last_state = status.get("state", "")
                         progress(request["step"], f"Remote job: {last_state or 'synchronizing'}")

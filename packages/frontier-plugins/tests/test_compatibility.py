@@ -105,3 +105,13 @@ def test_learned_solver_families_are_versioned_and_named():
     assert set(ENTRY_POINT_APIS.values()) <= set(FAMILY_KINDS)
     assert check_api({"solvers": ">=1,<2"}, family="solvers").compatible
     assert not check_api({"solvers": ">=1,<2"}, family="problems").compatible
+
+
+def test_the_framework_family_is_versioned_and_named():
+    from frontier_plugins import API_VERSIONS, ENTRY_POINT_APIS, FAMILY_KINDS
+
+    assert ENTRY_POINT_APIS["frontier.frameworks"] == "frameworks"
+    assert API_VERSIONS["frameworks"] == "1.0.0"
+    assert FAMILY_KINDS["frameworks"] == "framework"
+    assert check_api({"frameworks": ">=1,<2"}, family="frameworks").compatible
+    assert not check_api({"frameworks": ">=2"}, family="frameworks").compatible
