@@ -62,7 +62,16 @@ POST   /api/v1/compute/workers/local/{start|stop} -> 201 LocalWorker (503 no_wor
 GET    /api/v1/plugins[?available=&refresh=]  -> {plugins,connectors,exporters,importers,python,state_file,...}
 GET    /api/v1/plugins/{id}, .../health, .../files/{path}; GET /api/v1/plugins/doctor, /exporters, /ops, /ops/{op}
 GET    /api/v1/frameworks[?refresh=]       -> {schema,frameworks:[{id,name,version,licence,runtime,capabilities,limits,environment,examples,health}],invalid,available:[{plugin,name,summary,version,licence,trust,status}],can_install}  (frameworks.md)
-POST   /api/v1/plugins/{id}/{install|uninstall|enable|disable} -> 202 {op}   (output grows line by line in /ops/{op})
+                                                 each plugin: installed (for the caller), applies {scope,scope_name,version}, installs [{scope,scope_id,scope_name,version,source,installed_by,installed_at}];
+                                                 install_scopes {user,teams:[{id,name}],org}: whom the caller may install for
+POST   /api/v1/plugins/{id}/{install|uninstall} {scope?: user|team|org|server, team?, upgrade?} -> 202 {op,state[,job_id]}   (default scope user; output in /ops/{op}; ../EXTENSION-SCOPES.md)
+POST   /api/v1/plugins/install {source,scope?,team?}; POST /api/v1/plugins/upload?filename=&scope=&team= (the archive as body) -> 202 {op,...}
+POST   /api/v1/plugins/{id}/{enable|disable} -> 202 {op}   (the server's own environment; plugins.manage)
+GET    /api/v1/plugins/packages/{sha256}      -> the stored wheel, for whoever it applies to and for the jobs that carry it
+GET    /api/v1/plugins/migrate?organizations= -> the plan; POST {organizations:[id]} writes it (plugins.manage)
+GET    /api/v1/runs/{id}/extensions           -> {recorded,extensions:[{id,dist,version,digest,source,scope,scope_name,recorded?}],loaded:[{id,version,path}]}   (installed for the job; what its process loads)
+GET    /api/v1/extension-grants               -> {grants,permissions,user_installs}; POST|DELETE {user|to_team,permission,team?}   (users.manage)
+PUT    /api/v1/extension-settings {user_installs} -> the same   (users.manage)
 POST   /api/v1/plugins/exporters/{vendor}/install {dest,force}; POST /api/v1/plugins/try/{detect,describe,convert}
 GET    /api/v1/benchmarks, /api/v1/benchmarks/{name}; POST /api/v1/benchmarks/{name}/run; GET /api/v1/benchmark-candidates
 GET    /api/v1/reports, /api/v1/evidence, /api/v1/evidence/{id}; PUT /api/v1/evidence/{id}
