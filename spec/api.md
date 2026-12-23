@@ -204,7 +204,7 @@ past state of a pipeline run is shown (`docs/spec/pipeline-run-events.md`, secti
 
 ### Managed cloud over HTTP
 
-A worked example is [Run on a cloud GPU over HTTP](../guide/howto/cloud-run-over-http.md).
+A worked example is in the user guide, "Run on a cloud GPU over HTTP".
 
 ```
 GET    /api/v1/compute/environment-offers[?volume=]  -> {provider,offers:[{provider,gpu_type,gpu_mem_gb,price_per_hour,available,tier}]}   (price of one GPU; `available` is for a machine with one)
