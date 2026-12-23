@@ -668,7 +668,7 @@ def test_an_image_too_old_for_extensions_is_refused_before_the_job_starts():
         + "9ecf1dc5996a43d190683192b5e4bceee23d3d59"
     )
     why = stale_image(1, False, ["physicsnemo", nedo])
-    assert why and "frontier-nedo" in why and "Dockerfile.runtime" in why
+    assert why and "frontier-nedo" in why and "runtime image" in why
     # the server's own code travels with the job: its installer runs instead of the image's
     assert stale_image(1, True, [nedo]) is None
     # named extras are what every image installs

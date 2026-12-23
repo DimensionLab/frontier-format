@@ -32,7 +32,7 @@ PROTOCOL = 1
 #: `org.dimensionlab.frontier.runtime-contract` label and `FRONTIER_RUNTIME_CONTRACT`.
 #: 2: extras accept git extensions and uploaded wheels; images may bake extras folders.
 RUNTIME_CONTRACT = 2
-#: Where an image keeps the extras folders it was built with (deploy/Dockerfile.runtime).
+#: Where an image keeps the extras folders it was built with (Frontier runtime images).
 BAKED_EXTRAS = Path("/opt/frontier/extras")
 MAX_UNPACKED_BYTES = 100 * 1024**3
 
@@ -771,7 +771,7 @@ def stale_image(contract: int, overlay: bool, extras: list[str]) -> str | None:
     return (
         f"The environment's image (runtime contract {contract}) cannot install extensions; "
         f"this job needs contract {RUNTIME_CONTRACT} for {newer[0].split(' @')[0]}. Use an "
-        "image built from deploy/Dockerfile.runtime (compute.image), or run the server from "
+        "current Frontier runtime image (compute.image), or run the server from "
         "a source checkout so environments receive its code."
     )
 
