@@ -39,7 +39,7 @@ def test_results_are_attached_and_the_run_is_closed(tmp_path, monkeypatch):
         def upload_artifact(self, run_id, path, name):
             calls.append(("upload", name))
 
-    def train(request):
+    def train(request, **_):
         out = tmp_path / "output"
         assert request["output"] == str(out)
         assert request["target"] == "env_1"
@@ -86,7 +86,7 @@ def test_a_failed_remote_run_is_marked_failed(tmp_path, monkeypatch):
         def upload_artifact(self, run_id, path, name):
             pass
 
-    def broken(request):
+    def broken(request, **_):
         raise RuntimeError("Remote job job-1 ended without results: failed")
 
     monkeypatch.setattr(_server, "ServerClient", Client)
@@ -205,7 +205,7 @@ def test_a_stopped_run_keeps_its_files_and_ends_killed(tmp_path, monkeypatch):
         def upload_artifact(self, run_id, path, name):
             uploaded.append(name)
 
-    def stopped(request):
+    def stopped(request, **_):
         # the relay stopped the remote job and brought back its checkpoint
         (tmp_path / "output" / "last.pt").write_bytes(b"weights")
         raise remote.Stopped("Remote execution cancelled")

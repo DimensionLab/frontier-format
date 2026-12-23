@@ -7,7 +7,8 @@ environment through :mod:`frontier_data.remote`, attaches every file the trainin
 the run, and marks the run finished or failed. The remote job's output is copied here while
 it runs (after each checkpoint), so a run whose environment ends early is failed with the
 files it had written by then; a stopped run (a cancelled job) stops the remote job, keeps
-what it wrote and ends as killed. The environment's connection reaches this
+what it wrote and ends as killed. The metrics the training logs there reach the run while
+it trains (:class:`frontier_data.remote.MetricsRelay`). The environment's connection reaches this
 process only when a trusted worker claims the job (``FRONTIER_REMOTE_ENVIRONMENTS``).
 """
 
@@ -108,6 +109,16 @@ def run(request: dict[str, Any]) -> int:
     client.patch_run(run_id, state="running")
     error = ""
     stopped = False
+
+    def relay(state: dict[str, Any], save: Any) -> remote.MetricsRelay:
+        # the metrics the training logs on the environment reach this run as it logs them
+        return remote.MetricsRelay(
+            lambda records, key: client.post_metrics(run_id, records, idempotency_key=key),
+            run_id,
+            state,
+            save,
+        )
+
     try:
         code = remote.client(
             {
@@ -116,7 +127,8 @@ def run(request: dict[str, Any]) -> int:
                 "argv": trainer_argv(request),
                 "output": str(output),
                 "context": [],
-            }
+            },
+            metrics=relay,
         )
     except KeyboardInterrupt:
         # stopped (`frontier runs stop`, a cancelled job): the relay stopped the remote job

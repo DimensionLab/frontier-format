@@ -164,6 +164,12 @@ SNAPSHOT_MIN_SECS = 60.0
 #: what a snapshot leaves out: the log travels as the job's log, changed inputs at the end
 SNAPSHOT_SKIP = frozenset({"remote-tool.log", ".frontier-input-changes", ".remote-job.json"})
 _EVENT_PREFIX = "frontier-event: "
+#: the SDK's switch and line prefix for metrics a run prints instead of posting
+#: (``frontier._server.METRICS_ECHO_ENV`` / ``METRICS_ECHO_PREFIX``)
+METRICS_ECHO_ENV = "FRONTIER_METRICS_ECHO"
+METRICS_PREFIX = "frontier-metrics: "
+#: most metric records the relay posts in one request
+METRICS_BATCH = 500
 
 
 def _checkpoint_event(line: str) -> bool:
@@ -358,7 +364,11 @@ def execute(
             if not k.startswith("FRONTIER_")
             and not any(part in k.upper() for part in ("TOKEN", "SECRET", "PASSWORD", "API_KEY"))
         }
-        env.update(PYTHONUNBUFFERED="1", FRONTIER_PIPELINE_STEP=request["step"])
+        # the tool's run cannot reach the owning server: it prints its metrics, and the
+        # client relays them to the run from this job's log (MetricsRelay)
+        env.update(
+            PYTHONUNBUFFERED="1", FRONTIER_PIPELINE_STEP=request["step"], **{METRICS_ECHO_ENV: "1"}
+        )
         proc = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,
@@ -397,7 +407,8 @@ def execute(
             for line in proc.stdout:
                 line = replace(line, reverse)
                 snapshots.echo(line)
-                log.write(line)
+                if METRICS_PREFIX not in line:
+                    log.write(line)
                 snapshots.after(line)
         code = proc.wait()
         finished.set()
@@ -813,6 +824,144 @@ TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 STOP_WAIT_SECS = 90.0
 
 
+class MetricsRelay:
+    """Posts the metrics a remote job's run prints (``frontier-metrics:`` lines of its log)
+    to the run on this server, while the job runs.
+
+    The SDK numbers a process's records from 0 under a stream id (``s``); the relay posts
+    them in order, in batches, each with an ``Idempotency-Key`` derived from the stream and
+    the batch's first and last number. Its cursor (``state``: the last number posted per
+    stream, the batch being posted and the log offset read up to) is saved through ``save``
+    before and after each post, so a relay that restarts reads the log again from that
+    offset, posts the batch it may have posted already with the same key (the server keeps
+    it once) and skips what it posted. ``post(records, key)`` raises on failure; a failed
+    post is tried again on the next poll, a rejected one is dropped."""
+
+    def __init__(
+        self,
+        post: Any,
+        scope: str,
+        state: dict[str, Any] | None = None,
+        save: Any = None,
+        batch: int = METRICS_BATCH,
+    ) -> None:
+        state = state or {}
+        self.post = post
+        self.scope = scope
+        self.save = save
+        self.batch = batch
+        posted = state.get("posted")
+        self.posted: dict[str, int] = (
+            {str(k): int(v) for k, v in posted.items()} if isinstance(posted, dict) else {}
+        )
+        pending = state.get("pending")
+        self.pending: list[Any] | None = (
+            pending if isinstance(pending, list) and len(pending) == 3 else None
+        )
+        self.log_offset = int(state.get("log_offset") or 0)
+        #: records read and not posted, by stream and number
+        self.buffer: dict[str, dict[int, dict[str, Any]]] = {}
+        self.sent = 0
+        self.skipped = 0
+        self._warned = ""
+
+    def feed(self, line: str) -> bool:
+        """Take the records of one log line; False when it holds none."""
+        at = line.find(METRICS_PREFIX)
+        if at < 0:
+            return False
+        try:
+            message = json.loads(line[at + len(METRICS_PREFIX) :])
+            stream = str(message.get("s") or "")
+            first = int(message["seq"])
+            records = message["records"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return True  # a damaged line: its numbers are skipped when later ones arrive
+        if not isinstance(records, list):
+            return True
+        done = self.posted.get(stream, -1)
+        held = self.buffer.setdefault(stream, {})
+        for offset, record in enumerate(records):
+            if first + offset > done and isinstance(record, dict):
+                held[first + offset] = record
+        return True
+
+    def key(self, stream: str, first: int, last: int) -> str:
+        import uuid
+
+        name = f"frontier-metrics:{self.scope}:{stream}:{first}:{last}"
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, name))
+
+    def state(self) -> dict[str, Any]:
+        return {"posted": dict(self.posted), "pending": self.pending, "log_offset": self.log_offset}
+
+    def _save(self) -> None:
+        if self.save is not None:
+            try:
+                self.save(self.state())
+            except OSError as exc:
+                self._warn(f"the metrics cursor could not be saved: {one_line_of(exc)}")
+
+    def _warn(self, text: str) -> None:
+        if text != self._warned:
+            self._warned = text
+            print(f"Metrics relay: {text}", flush=True)
+
+    def _send(self, stream: str, first: int, last: int) -> bool:
+        """Post records ``first..last`` of ``stream``; False to try again later."""
+        held = self.buffer.get(stream, {})
+        records = [held[n] for n in range(first, last + 1) if n in held]
+        self.pending = [stream, first, last]
+        self._save()
+        try:
+            if records:
+                self.post(records, self.key(stream, first, last))
+        except Exception as exc:  # noqa: BLE001 - the run's metrics never fail the job
+            status = getattr(exc, "status", None)
+            if status is None or status in TRANSIENT_STATUS:
+                self._warn(f"posting metrics failed, trying again: {one_line_of(exc)}")
+                return False
+            self._warn(f"the server rejected {len(records)} metric records: {one_line_of(exc)}")
+            self.skipped += len(records)
+        else:
+            self.sent += len(records)
+        for n in range(first, last + 1):
+            held.pop(n, None)
+        self.posted[stream] = last
+        self.pending = None
+        return True
+
+    def flush(self, log_offset: int | None = None, final: bool = False) -> None:
+        """Post what was read: the batch a restarted relay left pending first, then each
+        stream's records in order. A number missing while later ones were read is lost
+        (a damaged line) and skipped. ``log_offset`` is where the log has been read to; it
+        is saved once everything read before it is posted."""
+        if self.pending is not None:
+            stream, first, last = str(self.pending[0]), int(self.pending[1]), int(self.pending[2])
+            held = self.buffer.get(stream, {})
+            if not final and not all(n in held for n in range(first, last + 1)):
+                if not held or max(held) < last:
+                    return  # not read again yet
+            if not self._send(stream, first, last):
+                return
+        for stream, held in self.buffer.items():
+            while held:
+                start = self.posted.get(stream, -1) + 1
+                if start not in held:
+                    lowest = min(held)
+                    self.skipped += lowest - start
+                    self._warn(f"metric records {start}..{lowest - 1} were not readable")
+                    start = lowest
+                end = start
+                while end + 1 in held and end + 1 - start < self.batch:
+                    end += 1
+                if not self._send(stream, start, end):
+                    return
+        if log_offset is not None:
+            self.log_offset = log_offset
+        self._save()
+
+
 class Stopped(KeyboardInterrupt):
     """The relay was asked to stop (SIGTERM, SIGINT) and has stopped the remote job; what
     the job wrote until then is in the output directory."""
@@ -839,6 +988,8 @@ class Dedicated:
         self.streamed = False
         #: the newest snapshot of the job's output its log announced
         self.snapshot = ""
+        #: posts the metrics the job's run prints to the run here, when there is one
+        self.metrics: MetricsRelay | None = None
 
     def call(self, method: str, path: str, **kwargs: Any) -> Any:
         response = self.http.request(method, "/api/v1" + path, **kwargs)
@@ -906,9 +1057,10 @@ class Dedicated:
         cancelled job is marked so at once; its process may still be packing its output."""
         return self.call("GET", f"/jobs/{job}").get("exit_code") is not None
 
-    def stream(self, job: str) -> None:
-        """Print the records of the remote job's log written since the last call. While
-        the job runs, its last record is held back: lines may still continue it."""
+    def stream(self, job: str) -> int:
+        """Print the records of the remote job's log written since the last call and relay
+        its metrics; returns how many records were read. While the job runs, its last
+        record is held back: lines may still continue it."""
         page = self.call(
             "GET",
             f"/jobs/{job}/log",
@@ -919,6 +1071,10 @@ class Dedicated:
             rows = rows[:-1]
         for row in rows:
             for line in [row.get("text", ""), *row.get("more", [])]:
+                if self.metrics is not None and self.metrics.feed(line):
+                    continue
+                if METRICS_PREFIX in line:
+                    continue  # metrics for a run this relay does not post to
                 if not line.startswith('{"protocol"'):
                     print(line, flush=True)
                     continue
@@ -928,6 +1084,15 @@ class Dedicated:
                         self.snapshot = announced["snapshot"]
             self.streamed = True
         self.log_offset = int(page.get("offset", self.log_offset)) + len(rows)
+        if self.metrics is not None:
+            self.metrics.flush(self.log_offset, final=not page.get("running"))
+        return len(rows)
+
+    def drain(self, job: str, limit: int = 10_000) -> None:
+        """Read the rest of a finished job's log (a page holds at most 500 records)."""
+        for _ in range(limit):
+            if not self.stream(job):
+                return
 
     def download(self, digest: str, path: Path) -> None:
         with self.http.stream("GET", f"/api/v1/compute/transfers/{digest}/content") as response:
@@ -1306,7 +1471,10 @@ def stop_job(
     keep(final=True)
 
 
-def client(request: dict[str, Any]) -> int:
+def client(request: dict[str, Any], metrics: Any = None) -> int:
+    """Run ``request`` on its environment and bring its output back. ``metrics(state,
+    save)``, when given, makes the :class:`MetricsRelay` that posts the job's metrics to
+    its run, from the cursor ``state`` a relay before this one saved."""
     import httpx
 
     target = request["target"]
@@ -1447,6 +1615,20 @@ def client(request: dict[str, Any]) -> int:
                 )
             if not isinstance(job, str) or not job:
                 raise ValueError("Remote runtime did not return a valid job identifier")
+            if metrics is not None and isinstance(transport, Dedicated):
+                cursor = prior.get("metrics") if prior.get("job") == job else None
+
+                def save_cursor(state: dict[str, Any]) -> None:
+                    held = json.loads(record.read_text()) if record.exists() else {}
+                    if held.get("job") == job:
+                        record.write_text(json.dumps({**held, "metrics": state}))
+
+                relay = metrics(cursor if isinstance(cursor, dict) else {}, save_cursor)
+                transport.metrics = relay
+                # what was read and relayed before a restart is not printed or posted again
+                if relay.log_offset:
+                    transport.log_offset = relay.log_offset
+                    transport.streamed = True
             print(f"Remote job {job}: queued on {target}", flush=True)
             deadline = time.monotonic() + connection.get("timeout_secs", 3600)
             last_state = ""
@@ -1471,6 +1653,10 @@ def client(request: dict[str, Any]) -> int:
                         with contextlib.suppress(httpx.HTTPError, ValueError):
                             stream(job)
                     if status["finished"]:
+                        drain = getattr(transport, "drain", None)
+                        if drain is not None:
+                            with contextlib.suppress(httpx.HTTPError, ValueError):
+                                drain(job)
                         break
                     keep()
                     time.sleep(2)
