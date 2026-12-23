@@ -807,7 +807,11 @@ def test_a_solver_training_runs_without_a_dataset_and_starts_from_the_solver_wir
             {
                 "id": "domain",
                 "kind": "solver_training",
-                "params": {"config": "my_solver.yaml", "overrides": "train.lr=0.0001"},
+                "params": {
+                    "config": "my_solver.yaml",
+                    "overrides": "train.lr=0.0001",
+                    "probes": [{"name": "loss", "source": "train/loss", "every": 10}],
+                },
                 "inputs": ["general"],
             },
         ],
@@ -835,6 +839,11 @@ def test_a_solver_training_runs_without_a_dataset_and_starts_from_the_solver_wir
     assert domain[domain.index("--config") + 1] == "my_solver.yaml"
     assert domain[domain.index("--init-from") + 1] == str(tmp_path / "work" / "general")
     assert "train.lr=0.0001" in domain and "--scenarios" not in domain
+    # the step's probes travel on its command line; a step without probes has none
+    assert json.loads(domain[domain.index("--probes") + 1]) == [
+        {"name": "loss", "source": "train/loss", "every": 10}
+    ]
+    assert "--probes" not in general
     events = _events(capfd.readouterr().out)
     assert _states(events, "domain")[-1] == "succeeded"
 

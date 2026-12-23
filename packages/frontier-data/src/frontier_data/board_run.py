@@ -97,6 +97,16 @@ def one_line(text: str, limit: int = 300) -> str:
     return (lines[-1] if lines else "The step failed without a message")[:limit]
 
 
+def probes_argv(params: dict[str, Any]) -> list[str]:
+    """The trainer's ``--probes`` for the Probe nodes of a training step (``params.probes``,
+    which the canvas fills from the nodes wired to the step). They travel on the command
+    line, so a step that runs on a cloud environment logs them too."""
+    probes = params.get("probes")
+    if not isinstance(probes, list) or not probes:
+        return []
+    return ["--probes", json.dumps(probes, separators=(",", ":"))]
+
+
 def _slug(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", text).strip("-").lower() or "board"
 
@@ -879,6 +889,7 @@ class BoardRun:
             argv += ["--set", f"{key}={json.dumps(value)}"]
         if p.get("allow_ungated"):
             argv.append("--allow-ungated")
+        argv += probes_argv(p)
         code, last = self._child(step, [sys.executable, "-m", *argv], model_files_env or None)
         why = self._reason(step, last)
         if code == 0:
@@ -979,6 +990,7 @@ class BoardRun:
                 argv += ["--set", item.strip()]
         for key, value in sets.items():
             argv += ["--set", f"{key}={json.dumps(value)}"]
+        argv += probes_argv(p)
         code, last = self._child(step, [sys.executable, "-m", *argv])
         if code != 0:
             self.failed(step, self._reason(step, last) or f"Training ended with exit code {code}")
