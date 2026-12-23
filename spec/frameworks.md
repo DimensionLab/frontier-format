@@ -198,14 +198,14 @@ what the framework needs.
 
 ### Files of a run
 
-| File                                     | Content                                                                                                                                                    |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `summary.json`                           | The run's summary: stages with seconds and status, `skipped`, `warnings`, `resources`, `metrics`, `expected`, `checkpoints`, `exports`, `fields`, `error`. |
-| `framework.json`                         | Framework, example, params, resources and every registered checkpoint, export and field sample; what a resumed training and a later process read.          |
-| `expected.json`                          | The comparison with the example's expected values.                                                                                                         |
-| `checkpoints/`                           | Whatever the framework wrote and registered.                                                                                                               |
-| `export/<format>/`, `export/export.json` | Exported files with SHA-256, size, inputs and outputs.                                                                                                     |
-| `predictions/<sample>.zarr.tar`          | 2D/3D results as Frontier dataset samples, read by the app's viewers.                                                                                      |
+| File                                     | Content                                                                                                                                                                    |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `summary.json`                           | The run's summary: stages with seconds and status, `skipped`, `warnings`, `resources`, `metrics`, `last_metrics`, `expected`, `checkpoints`, `exports`, `fields`, `error`. |
+| `framework.json`                         | Framework, example, params, resources and every registered checkpoint, export and field sample; what a resumed training and a later process read.                          |
+| `expected.json`                          | The comparison with the example's expected values.                                                                                                                         |
+| `checkpoints/`                           | Whatever the framework wrote and registered.                                                                                                                               |
+| `export/<format>/`, `export/export.json` | Exported files with SHA-256, size, inputs and outputs.                                                                                                                     |
+| `predictions/<sample>.zarr.tar`          | 2D/3D results as Frontier dataset samples, read by the app's viewers.                                                                                                      |
 
 With a server the registered files are attached to the run as they are made; on a managed
 cloud environment the whole output directory is attached when the run ends.
@@ -347,7 +347,7 @@ that are not installed and the ones that are switched off, each with its `status
 template gallery lists them with a link to their page under Extensions, where they are
 installed (`can_install`: whether the caller may). The plugin listing
 (`GET /api/v1/plugins`) carries, for an extension that brings frameworks, the same rows under
-`frameworks` and one project template per example under `templates`, with the id
+`frameworks`, with `example_count` in place of the examples, and one project template per example under `templates`, with the id
 `<framework>-<example>`, `board: "framework"` and `config: "framework/<framework>/<example>"`.
 A template's `framework` table holds what its card and board show: the problem, the dataset
 with source and licence, the hardware, the expected values, the plots, the result view, the
