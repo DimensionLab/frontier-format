@@ -764,7 +764,12 @@ def _left_out_of_code(project: Path, elsewhere: set[str]) -> bool:
     if extension_set.normalize(name) in current.included:
         return False
     found = current.find(name)
-    return found is None or bool(found.digest) or extension_set.normalize(name) in elsewhere
+    if extension_set.normalize(name) in elsewhere:
+        return True
+    if found is None:
+        extension_ids = meta["entry-points"]["frontier.plugins"]
+        return not current.brought(name, next(iter(extension_ids), ""))
+    return bool(found.digest)
 
 
 def pack_code(packages: Path, archive: Path) -> str:

@@ -9,12 +9,17 @@ the organisation, as JSON in ``FRONTIER_EXTENSIONS``::
      "extensions": [{"id": "acme", "dist": "frontier-acme", "version": "1.2.0",
                      "digest": "<sha256 or null>", "file": "frontier_acme-1.2.0-....whl",
                      "scope": "user", "scope_name": "ada"}],
-     "can_install": {"user": true, "team": ["Aero: grace"], "org": ["ada"]}}
+     "can_install": {"user": true, "team": ["Aero: grace"], "org": ["ada"]},
+     "shared": false, "hidden": []}
 
 ``included`` extensions belong to Frontier itself. An extension without a digest is the
 version in the server's own Python environment. An installed extension outside the set is
-refused before its code is imported. Without the variable (a laptop, a script) every installed
-extension applies. This decides what applies to a job; it is no sandbox.
+refused before its code is imported. ``shared`` is an organisation that still uses everything
+the server brings without installing it: there an extension outside the list applies too (the
+server's own source tree brings some that its Python environment does not list), except those
+in ``hidden``, which the organisation gives to other teams only. Without the variable (a
+laptop, a script) every installed extension applies. This decides what applies to a job;
+it is no sandbox.
 """
 
 from __future__ import annotations
@@ -64,6 +69,17 @@ class ExtensionSet:
     included: frozenset[str] = frozenset()
     #: who can install what is missing: ``user`` (bool), ``team`` and ``org`` (names)
     can_install: dict[str, Any] = field(default_factory=dict)
+    #: the organisation uses what the server brings without installing it
+    shared: bool = False
+    #: ids the organisation gives to other teams only
+    hidden: frozenset[str] = frozenset()
+
+    def brought(self, dist: str, extension_id: str = "") -> bool:
+        """Whether an extension outside the list applies because the server brings it."""
+        if not self.shared:
+            return False
+        names = {normalize(dist), normalize(extension_id or dist)}
+        return not names & {normalize(h) for h in self.hidden}
 
     def find(self, dist: str) -> Extension | None:
         wanted = normalize(dist)
@@ -76,6 +92,8 @@ class ExtensionSet:
         shown = extension_id or dist
         found = self.find(dist)
         if found is None:
+            if self.brought(dist, extension_id):
+                return None
             return f"The extension {shown} is not installed for you. {self.advice(shown)}"
         if found.version and not _same_version(found.version, version):
             return (
@@ -127,6 +145,9 @@ def parse(text: str) -> ExtensionSet:
             extensions=rows,
             included=frozenset(normalize(str(n)) for n in doc.get("included", [])),
             can_install=dict(doc.get("can_install") or {}),
+            # a server before `shared` marked what it brings by the scope of its rows
+            shared=bool(doc.get("shared", any(row.scope == "server" for row in rows))),
+            hidden=frozenset(str(h) for h in doc.get("hidden") or []),
         )
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ExtensionSetError(f"{ENV} cannot be read: {exc}") from exc
@@ -140,6 +161,8 @@ def dump(extensions: ExtensionSet) -> str:
             "included": sorted(extensions.included),
             "extensions": [vars(e) for e in extensions.extensions],
             "can_install": extensions.can_install,
+            "shared": extensions.shared,
+            "hidden": sorted(extensions.hidden),
         },
         sort_keys=True,
     )

@@ -72,6 +72,23 @@ def test_an_extension_outside_the_set_is_refused_before_it_is_imported(tmp_path,
     assert "acme_two" not in sys.modules
 
 
+def test_an_organisation_on_the_shared_list_uses_what_the_server_brings():
+    """Also an extension of the server's source tree, which its environment does not list."""
+    listed = {"id": "acme", "dist": "acme", "version": "1", "digest": None, "scope": "server"}
+    doc = {"schema": extension_set.SCHEMA, "included": [], "extensions": [listed]}
+    # a server that does not say `shared` yet marks what it brings by the scope of its rows
+    for shared in (doc, {**doc, "extensions": [], "shared": True}):
+        assert extension_set.parse(json.dumps(shared)).refusal("acme-tree", "1.0") is None
+    given = extension_set.parse(json.dumps({**doc, "shared": True, "hidden": ["acme-secret"]}))
+    assert given.refusal("acme-tree", "1.0") is None
+    assert "not installed for you" in str(given.refusal("frontier-x", "1.0", "acme-secret"))
+    assert extension_set.parse(extension_set.dump(given)) == given
+    # a listed extension still has to be the listed version
+    assert "installed for you as version 1" in str(given.refusal("acme", "2"))
+    own = extension_set.parse(json.dumps({**doc, "shared": False}))
+    assert "not installed for you" in str(own.refusal("acme-tree", "1.0"))
+
+
 def test_advice_without_anybody_named_points_to_an_administrator():
     advice = extension_set.ExtensionSet().advice("acme")
     assert advice == "Ask an administrator of your organisation to install it."

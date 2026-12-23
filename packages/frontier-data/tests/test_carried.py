@@ -218,6 +218,14 @@ def test_the_sent_code_leaves_out_extensions_outside_the_set(tmp_path, monkeypat
         {"id": "acme-stored", "dist": "acme-stored", "version": "2.0", "digest": "0" * 64},
     )
     assert sent() == {"frontier-core-lib", "frontier-data", "acme-here"}
+    # an organisation that shares what the server brings also gets what only its source has
+    use(
+        monkeypatch,
+        {"id": "acme-here", "dist": "acme-here", "version": "1.0", "digest": None}
+        | {"scope": "server"},
+        {"id": "acme-stored", "dist": "acme-stored", "version": "2.0", "digest": "0" * 64},
+    )
+    assert sent() == {"frontier-core-lib", "frontier-data", "acme-here", "acme-other"}
 
 
 def test_the_tool_on_the_environment_gets_the_set_of_the_job(tmp_path, monkeypatch):
