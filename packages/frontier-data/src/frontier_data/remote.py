@@ -661,10 +661,21 @@ def _distribution_info(project: Path) -> tuple[str, dict[str, bytes]] | None:
     return folder, files
 
 
-def _left_out_of_code(project: Path) -> bool:
-    """Whether a package of the source checkout stays out of the code a job sends: an
-    extension that is not in the job's set, or that travels as a stored package (the code
-    would come before it on the module path)."""
+def _installed_elsewhere() -> set[str]:
+    """Names of the extensions the server's environment has from a repository or a wheel:
+    they are sent as such, pinned to what is installed."""
+    from frontier_plugins.extension_set import normalize
+
+    found = {normalize(re.split(r"[\[ @]", spec, maxsplit=1)[0]) for spec in installed_extensions()}
+    return found | {_wheel_name(wheel.name) for wheel in uploaded_extensions()}
+
+
+def _left_out_of_code(project: Path, elsewhere: set[str]) -> bool:
+    """Whether a package of the source checkout stays out of the code a job sends. A job runs
+    the installed version of an extension whatever its source, and the sent code comes first
+    on the module path: so an extension is left out when it is not in the job's set, when it
+    travels as a stored package, and when the server's environment has it from a repository
+    or a wheel (``elsewhere``) and not from this checkout."""
     import tomllib
 
     from frontier_plugins import extension_set
@@ -682,7 +693,7 @@ def _left_out_of_code(project: Path) -> bool:
     if extension_set.normalize(name) in current.included:
         return False
     found = current.find(name)
-    return found is None or bool(found.digest)
+    return found is None or bool(found.digest) or extension_set.normalize(name) in elsewhere
 
 
 def pack_code(packages: Path, archive: Path) -> str:
@@ -690,9 +701,12 @@ def pack_code(packages: Path, archive: Path) -> str:
     without caches and tests, with fixed metadata: the same code gives the same digest.
     Each package also gets `<package>/src/<name>-<version>.dist-info` with its entry points,
     so the runtime finds its plugins on the module path."""
+    from frontier_plugins import extension_set
+
+    elsewhere = _installed_elsewhere() if extension_set.current() is not None else set()
     with tarfile.open(archive, "w", dereference=True) as tar:
         for source in sorted(packages.glob("*/src")):
-            if _left_out_of_code(source.parent / "pyproject.toml"):
+            if _left_out_of_code(source.parent / "pyproject.toml", elsewhere):
                 continue
             info_files = _distribution_info(source.parent / "pyproject.toml")
             if info_files is not None:

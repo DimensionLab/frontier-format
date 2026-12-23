@@ -241,4 +241,43 @@ def test_the_tool_on_the_environment_gets_the_set_of_the_job(tmp_path, monkeypat
         given = request | ({"extensions": document} if document else {})
         result = remote.execute(given, root)
         remote.unpack(root / result["digest"], root / "out")
-        assert (root / "out" / "remote-tool.log").read_text().strip() == expected
+        # the tool's own line; the extensions it loads are listed before it
+        said = (root / "out" / "remote-tool.log").read_text().splitlines()
+        assert said[-1] == expected
+
+
+def test_an_extension_from_git_wins_over_the_copy_in_the_sent_code(tmp_path, monkeypatch):
+    """The checkout holds a newer copy of an extension the server's environment has from a
+    repository: the job gets the installed commit and not the copy, which would come first
+    on the module path. An extension installed from the checkout itself stays in the code."""
+    commit = "0123456789" * 4
+    url = "https://example.org/acme/solver"
+    direct = {"url": url, "vcs_info": {"vcs": "git", "commit_id": commit}}
+    installed(tmp_path / "site", "acme-solver", direct)
+    here = tmp_path / "packages" / "acme-here"
+    installed(
+        tmp_path / "site", "acme-here", {"url": here.as_uri(), "dir_info": {"editable": True}}
+    )
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    for name in ("acme-solver", "acme-here"):
+        source = tmp_path / "packages" / name / "src" / name.replace("-", "_")
+        source.mkdir(parents=True)
+        (source / "__init__.py").write_text("NEWER = True\n")
+        (source.parents[1] / "pyproject.toml").write_text(
+            f'[project]\nname = "{name}"\nversion = "9.0"\n'
+            f'[project.entry-points."frontier.plugins"]\n{name} = "x"\n'
+        )
+
+    def sent() -> set[str]:
+        remote.pack_code(tmp_path / "packages", tmp_path / "code.tar")
+        with tarfile.open(tmp_path / "code.tar") as tar:
+            return {name.split("/")[0] for name in tar.getnames()}
+
+    rows = [
+        {"id": name, "dist": name, "version": "1.0", "digest": None}
+        for name in ("acme-solver", "acme-here")
+    ]
+    use(monkeypatch, *rows)
+    assert sent() == {"acme-here"}
+    pinned = [e for e in remote.installed_extensions() if e.startswith("acme")]
+    assert pinned == [f"acme-solver @ git+{url}.git@{commit}"]
