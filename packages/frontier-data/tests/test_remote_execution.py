@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -1496,3 +1497,139 @@ def test_a_single_stray_404_for_the_job_does_not_lose_it(tmp_path, monkeypatch):
     request = _relay_request(tmp_path, monkeypatch, Flaky)
     assert remote.client(request) == 0
     assert (Path(request["output"]) / "last.pt").read_bytes() == b"final weights"
+
+
+def _losing_remote(tmp_path, losses: int, state: str = "failed"):
+    """An environment that loses the job ``losses`` times after a snapshot, then finishes it."""
+    from frontier_data import remote
+
+    def packed(name: str, text: str) -> tuple[str, Path]:
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "last.pt").write_text(text)
+        archive = tmp_path / f"{name}.tar"
+        return remote.pack(folder, archive), archive
+
+    snapshot, result = packed("snapshot", "step 100"), packed("result", "step 200")
+    held = {snapshot[0]: snapshot[1], result[0]: result[1]}
+    seen: dict = {"submitted": [], "uploaded": {}}
+
+    class Transport:
+        def __init__(self, _http):
+            self.step, self.snapshot, self.log_offset, self.metrics = "", "", 0, None
+
+        def call(self, method, path, **_kwargs):
+            return {"id": "probe", "state": "succeeded"} if "jobs" in path else {"supervisor": []}
+
+        def info(self, digest):
+            return {"exists": digest in seen["uploaded"], "protocol": 1, "runtime_contract": 9}
+
+        def upload(self, digest, path):
+            seen["uploaded"][digest] = path.read_bytes()
+
+        def submit(self, payload):
+            seen["submitted"].append(payload)
+            return f"job-{len(seen['submitted'])}"
+
+        def status(self, job):
+            self.snapshot = snapshot[0]
+            if len(seen["submitted"]) <= losses:
+                raise remote.NoResultError(job, state, "worker lost: no heartbeat", "tick 100")
+            digest = result[0]
+            return {"finished": True, "result": {"protocol": 1, "digest": digest, "exit_code": 0}}
+
+        def cancel(self, job):
+            pass
+
+        def download(self, digest, path):
+            path.write_bytes(held[digest].read_bytes())
+
+    return Transport, seen
+
+
+def test_a_job_its_environment_lost_starts_again_from_the_last_checkpoint(
+    tmp_path, monkeypatch, capsys
+):
+    from frontier_data import remote
+
+    fake, seen = _losing_remote(tmp_path, losses=2)
+    request = _relay_request(tmp_path, monkeypatch, fake)
+    assert remote.client(request) == 0
+    output = Path(request["output"])
+    assert (output / "last.pt").read_text() == "step 200"
+    first, second, third = seen["submitted"]
+    assert not any(i["path"] == request["output"] for i in first["inputs"])
+    for again in (second, third):
+        # the output kept here is what the new attempt starts from
+        [staged] = [i for i in again["inputs"] if i["path"] == request["output"]]
+        with tarfile.open(fileobj=io.BytesIO(seen["uploaded"][staged["digest"]])) as tar:
+            assert any(name.endswith("last.pt") for name in tar.getnames())
+        assert again["argv"] == first["argv"]
+    out = capsys.readouterr().out
+    assert "The environment lost the job (worker lost: no heartbeat)" in out
+    assert "from the last checkpoint as remote job job-3, attempt 3 of 4" in out
+    # why it was lost stays with the run
+    assert "worker lost" in json.loads((output / remote.DIAGNOSTICS_FILE).read_text())["reason"]
+
+
+@pytest.mark.parametrize(("state", "submitted"), [("failed", 4), ("cancelled", 1)])
+def test_a_job_that_is_lost_again_and_again_or_cancelled_ends(
+    tmp_path, monkeypatch, state, submitted
+):
+    from frontier_data import remote
+
+    fake, seen = _losing_remote(tmp_path, 99, state)
+    request = _relay_request(tmp_path, monkeypatch, fake)
+    with pytest.raises(remote.NoResultError, match="ended without results"):
+        remote.client(request)
+    assert len(seen["submitted"]) == submitted
+    assert (Path(request["output"]) / "last.pt").read_text() == "step 100"
+
+
+def test_the_record_of_an_outage_is_asked_for_until_the_server_answers(
+    tmp_path, monkeypatch, capsys
+):
+    from frontier_data import remote
+
+    monkeypatch.setattr(remote.time, "sleep", lambda _s: None)
+    answers = [OSError("404"), OSError("404"), {"supervisor": [], "free_disk_bytes": 1.5e9}]
+
+    class Transport:
+        def call(self, *_args):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    remote.note_outage(Transport(), tmp_path, 340)
+    assert not answers
+    assert "1.5 GB of its disk are free" in capsys.readouterr().out
+    [outage] = json.loads((tmp_path / remote.EVENTS_FILE).read_text())["outages"]
+    assert outage["server"]["free_disk_bytes"] == 1.5e9
+    note = {"process": "postgres", "note": "started again after it had stopped"}
+    assert remote.describe_exit(note) == "the postgres started again after it had stopped"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups")
+def test_leftovers_of_killed_runners_and_old_transfers_are_removed(tmp_path):
+    from frontier_data import remote
+
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    tool = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    dead, alive = tmp_path / f"execute-{ended.pid}-a", tmp_path / f"execute-{os.getpid()}-b"
+    for folder in (dead, alive):
+        folder.mkdir()
+    (dead / "tool.pid").write_text(str(tool.pid))
+    names = {name: tmp_path / (name * 64) for name in "abc"}
+    for path in names.values():
+        path.write_bytes(b"x")
+    for name in "ab":
+        os.utime(names[name], (1, 1))
+    remote.tidy(tmp_path, {"a" * 64}, low=0)
+    assert tool.wait(timeout=10) == -signal.SIGKILL
+    assert not dead.exists() and alive.exists()
+    assert all(path.exists() for path in names.values()), "enough space: nothing is evicted"
+    remote.tidy(tmp_path, {"a" * 64}, low=1 << 62)
+    # what this job uses and what is recent stay
+    assert names["a"].exists() and names["c"].exists() and not names["b"].exists()

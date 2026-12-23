@@ -208,6 +208,7 @@ class Snapshots:
         self.root = root
         self.reverse = reverse
         self.kept: list[str] = []
+        self.warned = False
         self.signature: tuple[Any, ...] = ()
         self.last = time.monotonic()
         self.wanted = threading.Event()
@@ -246,10 +247,23 @@ class Snapshots:
             if wait > 0 and self.closed.wait(wait):
                 return
             self.wanted.clear()
+            self.warn_low_disk()
             try:
                 self.take(force=asked)
             except Exception as exc:  # noqa: BLE001 - a file being written; the next one counts
                 self.echo(f"Snapshot of the output skipped: {one_line_of(exc)}\n")
+
+    def warn_low_disk(self) -> None:
+        """Say once that the disk is nearly full: a full one stops the environment's
+        database and loses what the job writes."""
+        with contextlib.suppress(OSError):
+            free = shutil.disk_usage(self.root).free
+            if free < LOW_DISK_BYTES and not self.warned:
+                self.warned = True
+                self.echo(
+                    f"The environment's disk is nearly full: {free / 1e9:.1f} GB free. The job "
+                    "fails when it is full; write less, or use an environment with more disk.\n"
+                )
 
     def _files(self) -> list[Path]:
         return [
@@ -307,6 +321,53 @@ class Snapshots:
         return digest
 
 
+#: free space below which old transfers are removed, and the job's log warns
+LOW_DISK_BYTES = 5 * 10**9
+#: a transfer younger than this may still be on its way to or from its client
+TRANSFER_MIN_AGE = 600.0
+#: names the process group of a job's tool inside its work folder
+_TOOL_PID = "tool.pid"
+
+
+def _gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def tidy(root: Path, keep: set[str], low: int = LOW_DISK_BYTES) -> None:
+    """Remove what earlier jobs left in the transfer folder: the work folders of runners that
+    were killed (their tools are stopped first; they would hold the GPU), and, while the disk
+    is short of space, the oldest inputs and results that this job does not use."""
+    for left in root.glob("execute-*") if os.name == "posix" else ():
+        owner = left.name.split("-")[1]
+        if not owner.isdigit() or not _gone(int(owner)):
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            os.killpg(int((left / _TOOL_PID).read_text()), signal.SIGKILL)
+            print(f"Stopped the tool of an earlier job whose runner was killed ({left.name})")
+        shutil.rmtree(left, ignore_errors=True)
+    now = time.time()
+    old: list[tuple[float, Path]] = []
+    for path in root.iterdir():
+        with contextlib.suppress(OSError):
+            age = now - path.stat().st_mtime
+            if path.name.startswith("snapshot-") and age > TRANSFER_MIN_AGE:
+                path.unlink()
+            elif valid_digest(path.name) and path.name not in keep and age > TRANSFER_MIN_AGE:
+                old.append((-age, path))
+    for _, path in sorted(old):
+        if shutil.disk_usage(root).free >= low:
+            return
+        size = path.stat().st_size
+        path.unlink(missing_ok=True)
+        print(f"Removed an old transfer to free {size / 1e9:.2f} GB")
+
+
 def execute(
     request: dict[str, Any], root: Path, cancel_event: threading.Event | None = None
 ) -> dict[str, Any]:
@@ -314,7 +375,15 @@ def execute(
     if request.get("protocol") != PROTOCOL:
         raise ValueError("Unsupported cloud execution protocol")
     root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="execute-", dir=root) as temporary:
+    keep = {str(item["digest"]) for item in request["inputs"]} | {str(request.get("code") or "")}
+    keep |= {
+        name.split(":")[1] for name in request.get("extras") or [] if name.startswith("wheel:")
+    }
+    try:
+        tidy(root, keep)
+    except OSError as exc:  # a folder that cannot be read does not stop the job
+        print(f"The transfer folder could not be tidied: {one_line_of(exc)}")
+    with tempfile.TemporaryDirectory(prefix=f"execute-{os.getpid()}-", dir=root) as temporary:
         work = Path(temporary)
         mappings: dict[str, str] = {}
         for index, item in enumerate(request["inputs"]):
@@ -381,6 +450,8 @@ def execute(
             env=env,
             start_new_session=cancel_event is not None,
         )
+        if cancel_event is not None:
+            (work / _TOOL_PID).write_text(str(proc.pid))
         finished = threading.Event()
         if cancel_event is not None:
 
@@ -1040,6 +1111,26 @@ TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 STOP_WAIT_SECS = 90.0
 
 
+#: records of a job's log in one answer (the most a server gives), and answers per poll
+LOG_PAGE = 500
+LOG_PAGES = 40
+#: how often a job that its environment lost is started again from its last checkpoint
+MAX_RESTARTS = 3
+#: how long a server that answers again is asked for its record of the outage
+RECORD_WAIT_SECS = 60.0
+
+
+class NoResultError(RuntimeError):
+    """The remote job is over and its runner never reported a result: it was cancelled, or
+    the runner, its worker or the machine was lost. A tool that fails has a result."""
+
+    def __init__(self, job: str, state: str, error: str, tail: str) -> None:
+        self.state = state
+        self.error = error
+        why = f" ({error})" if error else ""
+        super().__init__(f"Remote job {job} ended without results: {state}{why}\n{tail}")
+
+
 class MetricsRelay:
     """Posts the metrics a remote job's run prints (``frontier-metrics:`` lines of its log)
     to the run on this server, while the job runs.
@@ -1274,7 +1365,7 @@ class Dedicated:
                 return {"finished": True, "result": result}
         # the runtime's own words: without them a failure there cannot be understood here
         tail = "\n".join(response.text.strip().splitlines()[-25:])[-3000:]
-        raise RuntimeError(f"Remote job {job} ended without results: {status['state']}\n{tail}")
+        raise NoResultError(job, str(status["state"]), str(status.get("error") or ""), tail)
 
     def cancel(self, job: str) -> None:
         self.call("POST", f"/jobs/{job}/cancel")
@@ -1291,7 +1382,12 @@ class Dedicated:
         page = self.call(
             "GET",
             f"/jobs/{job}/log",
-            params={"format": "json", "raw": "1", "offset": self.log_offset, "limit": 500},
+            params={
+                "format": "json",
+                "raw": "1",
+                "offset": self.log_offset,
+                "limit": LOG_PAGE,
+            },
         )
         rows = page.get("lines") or []
         if page.get("running") and rows:
@@ -1447,6 +1543,8 @@ def keep_snapshot(transport: Any, digest: str, output: Path, temporary: Path) ->
 DIAGNOSTICS_FILE = "environment-diagnostics.json"
 #: the environment's outages a job survived (its server stopped and came back)
 EVENTS_FILE = "environment-events.json"
+#: files of an output that the relay wrote: no result of the job
+KEPT_HERE = frozenset({".remote-job.json", DIAGNOSTICS_FILE, EVENTS_FILE})
 #: how long the probe job of a diagnosis may take
 PROBE_SECS = 60.0
 #: Runs on the environment with the interpreter of its image (the sent code may be gone with
@@ -1501,6 +1599,11 @@ print("frontier-diagnostics: " + json.dumps({
     "max_uptime_s": os.environ.get("FRONTIER_ENVIRONMENT_MAX_UPTIME_S"),
     # what frontier-standalone recorded about exits of the server and the worker
     "supervisor_events": read(os.path.join(".frontier-standalone", "events.jsonl"), 8000),
+    "server_log": read(os.path.join(".frontier-standalone", "server.log"), 8000),
+    "postgres_log": read(os.path.join(
+        os.path.dirname(os.environ.get("FRONTIER_DB") or "x"), "postgres", "data", "start.log")),
+    "disk": run("df", "-B1", work, "/", "/tmp"),
+    "largest": run("sh", "-c", 'du -xb --max-depth=4 "$0" 2>/dev/null | sort -rn | head -25', work),
     "workdir": listing(work),
 }))
 """
@@ -1551,6 +1654,8 @@ def _epoch(stamp: Any) -> float:
 
 def describe_exit(event: dict[str, Any]) -> str:
     """One line for an exit the environment's supervisor recorded."""
+    if "status" not in event and event.get("note"):
+        return f"the {event.get('process', 'process')} {event['note']}"
     text = f"the {event.get('process', 'process')} exited with status {event.get('status', '?')}"
     if event.get("signal"):
         text += f" (signal {event['signal']})"
@@ -1566,10 +1671,17 @@ def note_outage(transport: Any, output: Path, seconds: float) -> None:
     """The environment's server answers again after ``seconds``: say what its supervisor
     recorded about the exit and keep it in :data:`EVENTS_FILE` of the output. Never raises."""
     found: dict[str, Any] = {}
-    try:
-        found = transport.call("GET", "/server") or {}
-    except Exception as exc:  # noqa: BLE001 - the job goes on; this is only the record
-        found = {"error": one_line_of(exc)}
+    # a server that has just come back may fail the next request again
+    until = time.monotonic() + RECORD_WAIT_SECS
+    while True:
+        try:
+            found = transport.call("GET", "/server") or {}
+            break
+        except Exception as exc:  # noqa: BLE001 - the job goes on; this is only the record
+            found = {"error": one_line_of(exc)}
+        if time.monotonic() >= until:
+            break
+        time.sleep(RECONNECT_SECS)
     exits = found.get("supervisor") if isinstance(found, dict) else None
     # the exits during this outage (the two clocks may differ by a little)
     since = time.time() - seconds - 120
@@ -1584,6 +1696,9 @@ def note_outage(transport: Any, output: Path, seconds: float) -> None:
         said = "; its supervisor recorded no exit: the server kept running, the way to it failed"
     else:
         said = ""
+    free = found.get("free_disk_bytes") if isinstance(found, dict) else None
+    if isinstance(free, int | float):
+        said += f"; {free / 1e9:.1f} GB of its disk are free"
     print(f"The environment's server answered again after {seconds:.0f} s{said}", flush=True)
     try:
         path = output / EVENTS_FILE
@@ -1873,8 +1988,23 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
             raise Stopped("Remote execution cancelled")
 
         kept = {"digest": "", "failed": ""}
+        #: held while files are put into the output; the job's result is the last to do so
+        keeping = threading.Lock()
+        complete = threading.Event()
+
+        def keep_meanwhile() -> None:
+            """Bring the newest snapshot home on a thread: a large one takes minutes, and
+            the job's log and metrics go on meanwhile."""
+            if getattr(transport, "snapshot", "") in ("", kept["digest"]) or keeping.locked():
+                return
+            threading.Thread(target=keep, daemon=True).start()
 
         def keep(final: bool = False) -> None:
+            with keeping:
+                if not complete.is_set():
+                    keep_newest(final)
+
+        def keep_newest(final: bool) -> None:
             """Download the newest snapshot the job announced, once. A snapshot that
             cannot be read now is tried again on the next poll (its first failure is
             reported); the run's files so far stay in ``output`` whatever happens to the
@@ -2000,10 +2130,63 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
             silent = False
             #: polls in a row that the answering server said it does not know the job
             missing = 0
+            #: how often the environment lost the job and it was started again
+            restarts = 0
+
+            def start_again() -> str:
+                """Submit the job once more with the output kept here as its start."""
+                again = [dict(item) for item in inputs if item["path"] != str(output)]
+                sources = [(item["digest"], Path(item["path"])) for item in again]
+                if any(p.is_file() and p.name not in KEPT_HERE for p in output.rglob("*")):
+                    sources.append(("", output))
+                for digest, path in sources:
+                    if digest and transport.info(digest)["exists"]:
+                        continue
+                    archive = Path(temporary) / "again.tar"
+                    sent = pack(path, archive)
+                    if not transport.info(sent)["exists"]:
+                        transport.upload(sent, archive)
+                    archive.unlink(missing_ok=True)
+                    if not digest:
+                        again.append({"path": str(path), "digest": sent, "file": False})
+                if payload.get("code") and not transport.info(payload["code"])["exists"]:
+                    archive = Path(temporary) / "code.tar"
+                    if packages is None or pack_code(packages, archive) != payload["code"]:
+                        raise ValueError("the code of the job is no longer on the environment")
+                    transport.upload(payload["code"], archive)
+                fresh = transport.submit({**payload, "inputs": again})
+                if isinstance(transport, Dedicated):
+                    transport.snapshot = ""
+                    transport.log_offset = 0
+                    if transport.metrics is not None:
+                        transport.metrics.log_offset = 0
+                return fresh
+
             try:
                 while time.monotonic() < deadline:
                     try:
                         status = transport.status(job)
+                    except NoResultError as exc:
+                        # The job's tool did not fail: its environment lost it (a worker that
+                        # was killed, a full disk). What its snapshots brought here is the
+                        # start of the next attempt.
+                        keep(final=True)
+                        record_diagnostics(transport, job, output, one_line_of(exc))
+                        if exc.state != "failed" or restarts >= MAX_RESTARTS:
+                            raise
+                        restarts += 1
+                        lost_job, job = job, start_again()
+                        start = "last checkpoint" if kept["digest"] else "beginning"
+                        print(
+                            f"The environment lost the job ({exc.error or 'no reason given'}). "
+                            f"Started it again from the {start} as remote job {job}, "
+                            f"attempt {restarts + 1} of {MAX_RESTARTS + 1}",
+                            flush=True,
+                        )
+                        held = json.loads(record.read_text()) if record.exists() else {}
+                        record.write_text(json.dumps({**held, "job": job, "lost": lost_job}))
+                        last_state = ""
+                        continue
                     except httpx.HTTPError as exc:
                         # a dropped connection or a proxy's 5xx does not end a job that may
                         # have run for hours: keep polling until the deadline. Nor does a
@@ -2046,16 +2229,19 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
                         progress(request["step"], f"Remote job: {last_state or 'synchronizing'}")
                     stream = getattr(transport, "stream", None)
                     if stream is not None:
-                        # a log that cannot be read now is read on the next poll, or at the end
+                        # a log that cannot be read now is read on the next poll, or at the end;
+                        # a tool that writes more than a page per poll is caught up with
                         with contextlib.suppress(httpx.HTTPError, ValueError):
-                            stream(job)
+                            for _ in range(LOG_PAGES):
+                                if (stream(job) or 0) < LOG_PAGE - 1:
+                                    break
                     if status["finished"]:
                         drain = getattr(transport, "drain", None)
                         if drain is not None:
                             with contextlib.suppress(httpx.HTTPError, ValueError):
                                 drain(job)
                         break
-                    keep()
+                    keep_meanwhile()
                     time.sleep(2)
                 else:
                     # the environment's lifetime is about to end: what it says goes first
@@ -2069,9 +2255,10 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
                     record_diagnostics(transport, job, output, one_line_of(exc))
                 raise
             result = status["result"]
-            restore_result(
-                fetch_result(transport, result, Path(temporary), request["step"]), inputs, output
-            )
+            restored = fetch_result(transport, result, Path(temporary), request["step"])
+            with keeping:
+                complete.set()
+                restore_result(restored, inputs, output)
             log = output / "remote-tool.log"
             streamed = getattr(transport, "streamed", False)
             if log.exists() and not streamed:
@@ -2085,7 +2272,9 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
 
                 def collect(result: dict[str, Any]) -> int:
                     restored = fetch_result(transport, result, Path(temporary), request["step"])
-                    return restore_result(restored, inputs, output)
+                    with keeping:
+                        complete.set()
+                        return restore_result(restored, inputs, output)
 
                 stop_job(transport, job, keep, collect)
                 record.unlink(missing_ok=True)
