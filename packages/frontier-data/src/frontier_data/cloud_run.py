@@ -97,6 +97,18 @@ def attach(client: Any, run_id: str, files: list[tuple[Path, str]]) -> list[str]
     return done + _upload(client, run_id, last)
 
 
+def post_metrics(client: Any, run_id: str, records: list[dict[str, Any]], key: str) -> None:
+    """Post a batch of metric records once (``Idempotency-Key``). Sent as a plain request: a
+    server's Python may carry an SDK older than this package, whose ``post_metrics`` takes
+    no key, and the relay must not depend on it."""
+    client._request(
+        "POST",
+        f"/api/v1/runs/{run_id}/metrics",
+        json=records,
+        headers={"Idempotency-Key": key},
+    )
+
+
 def run(request: dict[str, Any]) -> int:
     from frontier._run import _json_safe
     from frontier._server import ServerClient
@@ -113,7 +125,7 @@ def run(request: dict[str, Any]) -> int:
     def relay(state: dict[str, Any], save: Any) -> remote.MetricsRelay:
         # the metrics the training logs on the environment reach this run as it logs them
         return remote.MetricsRelay(
-            lambda records, key: client.post_metrics(run_id, records, idempotency_key=key),
+            lambda records, key: post_metrics(client, run_id, records, key),
             run_id,
             state,
             save,

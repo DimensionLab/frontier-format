@@ -863,6 +863,7 @@ class MetricsRelay:
         self.buffer: dict[str, dict[int, dict[str, Any]]] = {}
         self.sent = 0
         self.skipped = 0
+        self.failures = 0
         self._warned = ""
 
     def feed(self, line: str) -> bool:
@@ -919,12 +920,22 @@ class MetricsRelay:
         except Exception as exc:  # noqa: BLE001 - the run's metrics never fail the job
             status = getattr(exc, "status", None)
             if status is None or status in TRANSIENT_STATUS:
-                self._warn(f"posting metrics failed, trying again: {one_line_of(exc)}")
+                # held, not dropped: the batch goes when the server takes it; said once per
+                # kind of failure, and again with how much waits every so often
+                self.failures += 1
+                if self.failures == 1 or self.failures % 30 == 0:
+                    waiting = sum(len(h) for h in self.buffer.values())
+                    print(
+                        f"Metrics relay: posting metrics failed {self.failures} times, trying "
+                        f"again ({waiting} records waiting): {one_line_of(exc)}",
+                        flush=True,
+                    )
                 return False
             self._warn(f"the server rejected {len(records)} metric records: {one_line_of(exc)}")
             self.skipped += len(records)
         else:
             self.sent += len(records)
+            self.failures = 0
         for n in range(first, last + 1):
             held.pop(n, None)
         self.posted[stream] = last
