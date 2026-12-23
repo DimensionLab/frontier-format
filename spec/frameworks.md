@@ -188,6 +188,10 @@ For each stage the host skips what the framework or the example cannot do (recor
 metrics (under `eval/` when they carry no namespace) and compares them with `expected`.
 A process that did not train loads the best checkpoint first (`Adapter.load`).
 
+As a step of a board run the process reports `step.output` (its run, as soon as it exists),
+`step.progress` (the stage and how far it is) and `step.metric` (the expected metrics after
+`evaluate`), as [pipeline run events](pipeline-run-events.md).
+
 Exit codes: 0 finished, 1 the framework failed, 2 the config is invalid, 3 unsupported with
 `strict` (or a device, distribution or precision the framework lacks), 4 the machine lacks
 what the framework needs.
@@ -327,8 +331,28 @@ directory.
 | `devices`      | One process that sees every GPU of the run (`resources.devices`) and spreads the work itself, with its own launcher if it has one. |
 | `processes`    | One process per GPU, each with one visible GPU and its rank; rank 0 reports.                                                       |
 
-Frontier's PyTorch launcher is not put in front of a framework run. Several machines are
-not supported in version 1.
+A run that uses fewer GPUs than the machine shows is given only those
+(`CUDA_VISIBLE_DEVICES`), so the framework neither sees nor reserves the others.
+Frontier's PyTorch launcher is not put in front of a framework run, and a PyTorch
+rendezvous left in the job's environment is removed. A managed cloud environment is rented
+with the run's GPU count (`--gpus N`). Several machines are not supported in version 1.
+
+## In the app and the API
+
+No framework is installed by default. `GET /api/v1/frameworks` returns under `frameworks`
+what `python -m frontier.frameworks list --check --json` prints for the server's runtime:
+every installed framework with its runtime, capabilities, `limits`, environment, example
+catalogue and `health`. Under `available` it names the framework extensions of the catalog
+that are not installed and the ones that are switched off, each with its `status`; the
+template gallery lists them with a link to their page under Extensions, where they are
+installed (`can_install`: whether the caller may). The plugin listing
+(`GET /api/v1/plugins`) carries, for an extension that brings frameworks, the same rows under
+`frameworks` and one project template per example under `templates`, with the id
+`<framework>-<example>`, `board: "framework"` and `config: "framework/<framework>/<example>"`.
+A template's `framework` table holds what its card and board show: the problem, the dataset
+with source and licence, the hardware, the expected values, the plots, the result view, the
+stages, the example's parameters, `limits` and `unavailable` (why the framework cannot run
+on the runtime yet, with the fix; empty when it can).
 
 ## Health and provisioning
 

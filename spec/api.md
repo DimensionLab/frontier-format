@@ -61,6 +61,7 @@ GET    /api/v1/compute/workers                -> {online,local,local_running,loc
 POST   /api/v1/compute/workers/local/{start|stop} -> 201 LocalWorker (503 no_worker_binary) | 204
 GET    /api/v1/plugins[?available=&refresh=]  -> {plugins,connectors,exporters,importers,python,state_file,...}
 GET    /api/v1/plugins/{id}, .../health, .../files/{path}; GET /api/v1/plugins/doctor, /exporters, /ops, /ops/{op}
+GET    /api/v1/frameworks[?refresh=]       -> {schema,frameworks:[{id,name,version,licence,runtime,capabilities,limits,environment,examples,health}],invalid,available:[{plugin,name,summary,version,licence,trust,status}],can_install}  (frameworks.md)
 POST   /api/v1/plugins/{id}/{install|uninstall|enable|disable} -> 202 {op}   (output grows line by line in /ops/{op})
 POST   /api/v1/plugins/exporters/{vendor}/install {dest,force}; POST /api/v1/plugins/try/{detect,describe,convert}
 GET    /api/v1/benchmarks, /api/v1/benchmarks/{name}; POST /api/v1/benchmarks/{name}/run; GET /api/v1/benchmark-candidates
