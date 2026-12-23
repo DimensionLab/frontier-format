@@ -1658,6 +1658,29 @@ def stop_job(
     keep(final=True)
 
 
+def working_folder(output: Path) -> tempfile.TemporaryDirectory[str]:
+    """Where a job's inputs are packed and its results unpacked: beside ``output``, so on the
+    file system that has to hold the results anyway. The system's temporary folder is often
+    kept in memory and smaller than one 3D result. Folders of processes that were killed
+    before they could remove them are removed here."""
+    parent = output.parent
+    if not os.access(parent, os.W_OK | os.X_OK):
+        return tempfile.TemporaryDirectory()
+    prefix = f".{output.name}.transfer-"
+    # Windows has no signal 0: there os.kill would end the process it asks about
+    for left in parent.glob(f"{prefix}*") if os.name == "posix" else ():
+        owner = left.name.removeprefix(prefix).split("-")[0]
+        if not owner.isdigit():
+            continue
+        try:
+            os.kill(int(owner), 0)
+        except ProcessLookupError:
+            shutil.rmtree(left, ignore_errors=True)
+        except OSError:
+            continue
+    return tempfile.TemporaryDirectory(prefix=f"{prefix}{os.getpid()}-", dir=parent)
+
+
 def client(request: dict[str, Any], metrics: Any = None) -> int:
     """Run ``request`` on its environment and bring its output back. ``metrics(state,
     save)``, when given, makes the :class:`MetricsRelay` that posts the job's metrics to
@@ -1686,7 +1709,7 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
             headers={"Authorization": f"Bearer {connection['token']}"},
             timeout=120,
         ) as http,
-        tempfile.TemporaryDirectory() as temporary,
+        working_folder(output) as temporary,
     ):
         transport = Serverless(http) if serverless else Dedicated(http)
         transport.step = request["step"]

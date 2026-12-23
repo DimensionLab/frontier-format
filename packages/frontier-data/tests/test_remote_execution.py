@@ -545,6 +545,30 @@ def test_a_failure_that_is_no_conflict_still_stops_the_job(tmp_path, monkeypatch
         remote.install_extras(tmp_path / "transfers", [name])
 
 
+def test_results_are_unpacked_beside_the_output_and_leftovers_are_removed(tmp_path):
+    """Not in the system's temporary folder, which may be a small one in memory."""
+    import subprocess
+
+    from frontier_data.remote import working_folder
+
+    output = tmp_path / "runs" / "abc"
+    output.mkdir(parents=True)
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    leftover = output.parent / f".abc.transfer-{ended.pid}-x"
+    in_use = output.parent / f".abc.transfer-{os.getpid()}-x"
+    other_run = output.parent / f".abcd.transfer-{ended.pid}-x"
+    for folder in (leftover, in_use, other_run):
+        folder.mkdir()
+        (folder / "result.tar").write_bytes(b"x")
+    with working_folder(output) as folder:
+        assert Path(folder).parent == output.parent
+        assert not Path(folder).is_relative_to(output)
+    assert not Path(folder).exists()
+    assert not leftover.exists() or os.name != "posix"
+    assert in_use.exists() and other_run.exists()
+
+
 def test_remote_tools_include_the_showcase_pipeline():
     from frontier_data.remote import REMOTE_TOOLS
 
