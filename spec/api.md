@@ -202,6 +202,35 @@ lists what was attached by then, and `…/artifacts/{name}` and `…/predictions
 for something attached later. A time that is not RFC 3339 is 400. The board uses it while a
 past state of a pipeline run is shown (`docs/spec/pipeline-run-events.md`, section 6).
 
+### Managed cloud over HTTP
+
+A worked example is [Run on a cloud GPU over HTTP](../guide/howto/cloud-run-over-http.md).
+
+```
+GET    /api/v1/compute/environment-offers[?volume=]  -> {provider,offers:[{provider,gpu_type,gpu_mem_gb,price_per_hour,available,tier}]}   (price of one GPU; `available` is for a machine with one)
+GET    /api/v1/compute/environments           -> {environments:[Environment]}, newest first
+POST   /api/v1/compute/environments {name,hosting,gpu_type,gpus?,image?,network_volume_id,max_price_per_hour,max_runtime_secs,extras?,cuda_minimum?,team?}
+                                              -> 202 Environment in state `provisioning`; 409 no offer matches, or the allowance does not cover it
+GET    /api/v1/compute/environments/{id}      -> Environment
+DELETE /api/v1/compute/environments/{id}      -> Environment; the machine is terminated
+POST   /api/v1/projects/{id}/cloud-runs {name,config,environment,task?,dataset?,smoke?,tags?}
+                                              -> 201 {run,job:{id,state},environment,place}
+```
+
+`Environment` = `{id,name,provider,hosting,state,detail,instance_id,server_url,volume_id,
+created_at,updated_at,team_id,reserved_cents,spec}`. `state` is `provisioning`, `ready`,
+`unreachable` (it answers again or is given up), `failed`, `deleting` or `terminated`; `detail` says
+why. In the request, `hosting` is `local-server` (runs belong to this server), `cloud-server` or
+`serverless`; `gpu_type` is the name from an offer; `gpus` is 1 to 8 on one machine, default 1;
+`network_volume_id` is a volume of the provider or `ephemeral`; `max_price_per_hour` is for the
+whole machine; `max_runtime_secs` is 300 to 86400, after which the server ends the machine.
+`spec.price_per_hour` in the answer is what the machine costs. Offers and changes need
+`compute.manage`, reading environments `compute.read`.
+
+In a cloud run, `config` is the whole task config as a JSON object with every override applied, at
+most 1 MiB, and `environment` is a `ready` one; `task` is `train` (default) or `finetune`. The job's
+log, the run's metrics and its files are read like those of any other run.
+
 ### Data preparation (`docs/spec/data-prep.md` section 8)
 
 Reads come from the dataset's `.frontier/` store directly (JSON files, no interpreter);
