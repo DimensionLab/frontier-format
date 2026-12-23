@@ -64,7 +64,7 @@ GET    /api/v1/plugins/{id}, .../health, .../files/{path}; GET /api/v1/plugins/d
 GET    /api/v1/frameworks[?refresh=]       -> {schema,frameworks:[{id,name,version,licence,runtime,capabilities,limits,environment,examples,health}],invalid,available:[{plugin,name,summary,version,licence,trust,status}],can_install}  (frameworks.md)
                                                  each plugin: installed (for the caller), applies {scope,scope_name,version}, installs [{scope,scope_id,scope_name,version,source,installed_by,installed_at}];
                                                  install_scopes {user,teams:[{id,name}],org}: whom the caller may install for
-POST   /api/v1/plugins/{id}/{install|uninstall} {scope?: user|team|org|server, team?, upgrade?} -> 202 {op,state[,job_id]}   (default scope user; output in /ops/{op}; ../EXTENSION-SCOPES.md)
+POST   /api/v1/plugins/{id}/{install|uninstall} {scope?: user|team|org|server, team?, upgrade?} -> 202 {op,state[,job_id]}   (default scope user; output in /ops/{op}; design: "Extension scopes" in the Frontier docs)
 POST   /api/v1/plugins/install {source,scope?,team?}; POST /api/v1/plugins/upload?filename=&scope=&team= (the archive as body) -> 202 {op,...}
 POST   /api/v1/plugins/{id}/{enable|disable} -> 202 {op}   (the server's own environment; plugins.manage)
 GET    /api/v1/plugins/packages/{sha256}      -> the stored wheel, for whoever it applies to and for the jobs that carry it
