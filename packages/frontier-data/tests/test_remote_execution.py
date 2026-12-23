@@ -3,9 +3,14 @@
 import io
 import json
 import os
+import shlex
+import shutil
+import subprocess
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -340,6 +345,139 @@ def test_worker_command_puts_the_sent_code_in_front_of_the_image(tmp_path):
         "frontier_data.remote extras"
         in worker_command(str(root), payload, digest, ["physicsnemo"])[2]
     )
+
+
+def _acme(folder, version, name="frontier-acme"):
+    """A tiny extension as source: ``src/<package>`` and its project file."""
+    package = name.replace("-", "_")
+    module = folder / "src" / package
+    module.mkdir(parents=True)
+    (module / "__init__.py").write_text(f"VERSION = {version!r}\n")
+    (folder / "pyproject.toml").write_text(
+        f'[project]\nname = "{name}"\nversion = "{version}"\n'
+        f'[project.entry-points."frontier.plugins"]\n{name} = "{package}"\n'
+    )
+    return folder
+
+
+def _acme_wheel(tmp_path, version, name="frontier-acme"):
+    package = name.replace("-", "_")
+    info = f"{package}-{version}.dist-info"
+    path = tmp_path / f"{package}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{package}/__init__.py", f"VERSION = {version!r}\n")
+        archive.writestr(
+            f"{info}/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+        )
+        archive.writestr(f"{info}/entry_points.txt", f"[frontier.plugins]\n{name} = {package}\n")
+        archive.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
+    return path
+
+
+@pytest.mark.parametrize("named_set", [False, True], ids=["no set", "extension set"])
+@pytest.mark.parametrize(
+    ("name", "installable", "expected"),
+    [
+        ("frontier-acme", True, "0.2.0+dev1"),  # the project's own version runs
+        ("frontier-acme", False, "0.1.0"),  # left out here: the server's copy runs
+        ("frontier-hub", True, "0.1.0"),  # the runtime itself always comes from the server
+    ],
+)
+def test_an_uploaded_wheel_wins_over_the_servers_copy(
+    tmp_path, monkeypatch, name, installable, expected, named_set
+):
+    """The worker's real command in a real shell: the same package in the server's code and
+    in a wheel of the job, in different versions."""
+    from frontier_data import remote
+    from frontier_plugins import extension_set
+
+    if named_set and name in remote.RUNTIME_PACKAGES:
+        pytest.skip("a runtime package is never in a job's set")
+    package = name.replace("-", "_")
+    wheel = _acme_wheel(tmp_path, "0.2.0+dev1", name)
+    digest = remote.digest_file(wheel)
+    extras = [f"wheel:{digest}:{wheel.name}"]
+    if named_set:
+        # the server names the job's extensions: the sent code already leaves the stored
+        # package out, and what runs is the same
+        row = extension_set.Extension(name, name, "", digest if installable else None, wheel.name)
+        given = extension_set.dump(extension_set.ExtensionSet((row,), remote.RUNTIME_PACKAGES))
+        monkeypatch.setenv(extension_set.ENV, given)
+    packages = tmp_path / "packages"
+    _acme(packages / name, "0.1.0", name)
+    # the runtime's own code travels too, so the pod-side commands are the ones under test
+    here = remote.code_root()
+    assert here is not None
+    for own in ("frontier-data", "frontier-plugins", "frontier"):
+        shutil.copytree(
+            here / own, packages / own, ignore=shutil.ignore_patterns("tests", "__pycache__")
+        )
+    root = tmp_path / "volume" / "transfers"
+    root.mkdir(parents=True)
+    code = remote.pack_code(packages, tmp_path / "code.tar")
+    (tmp_path / "code.tar").rename(root / code)
+    # what install_extras leaves behind; the installer itself is tested above
+    extra = root.parent / "extras-test"
+    extra.mkdir()
+    if installable:
+        with zipfile.ZipFile(wheel) as archive:
+            archive.extractall(extra)
+    (extra / ".frontier-extras.json").write_text(
+        json.dumps({"extras": extras if installable else [], "installed": []})
+    )
+
+    command = remote.worker_command(str(root), {"argv": []}, code, extras)[2]
+    install, worker = "frontier_data.remote extras", 'exec "$py"'
+    assert install in command and worker in command
+    lines = [
+        f"extra={extra}" if install in line else line
+        for line in command.splitlines()
+        if not line.startswith(worker)
+    ]
+    ask = (
+        f"import json, {package} as p; from frontier_plugins import loaded; "
+        "print(json.dumps([p.VERSION, loaded.extensions()]))"
+    )
+    script = "\n".join([*lines, f"exec {sys.executable} -c {shlex.quote(ask)}"]).replace(
+        "py=/opt/venv/bin/python;", f"py={sys.executable};", 1
+    )
+    script = script.replace('[ -x "$py" ] || py=$(command -v python3 || command -v python)', "true")
+    done = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": ""}
+    )
+    assert done.returncode == 0, done.stderr
+    version, rows = json.loads(done.stdout.strip().splitlines()[-1])
+    assert version == expected
+    listed = {row["dist"]: row for row in rows}
+    if name in listed:  # reported as it runs
+        assert listed[name]["version"] == expected
+        assert ("extras-test" in listed[name]["path"]) == (expected != "0.1.0")
+    said = "this job's own package is used" in done.stderr
+    assert said == (expected != "0.1.0" and not named_set)
+
+
+def test_extensions_from_git_keep_their_place(tmp_path):
+    from frontier_data import remote
+
+    source = tmp_path / "frontier-nedo" / "src"
+    source.mkdir(parents=True)
+    git = "frontier-nedo @ git+https://github.com/DimensionLab/frontier-nedo.git@" + "a" * 40
+    extra = tmp_path / "extras-1"
+    extra.mkdir()
+    (extra / ".frontier-extras.json").write_text(json.dumps({"extras": [git]}))
+    assert remote.module_path([str(source)], extra) == ([str(source), str(extra)], [])
+
+
+def test_a_job_reports_the_extensions_it_ran(tmp_path, monkeypatch):
+    from frontier_data import cloud_run, remote
+
+    rows = [{"id": "acme", "dist": "frontier-acme", "version": "0.2.0", "path": "/x"}]
+    (tmp_path / remote.EXTENSIONS_FILE).write_text(json.dumps(rows))
+    summary = cloud_run._summary(tmp_path, {"target": "env"}, 0, "")
+    assert summary["extensions"] == rows
+    assert remote._extension_lines(rows) == ["extension acme 0.2.0 from /x\n"]
+    monkeypatch.setattr(remote.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="old"))
+    assert remote.extensions_in_use({}) == []  # a runtime that cannot say stops nothing
 
 
 def test_extras_are_named_never_free_text(tmp_path):

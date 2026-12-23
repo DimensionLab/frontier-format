@@ -15,6 +15,7 @@ process only when a trusted worker claims the job (``FRONTIER_REMOTE_ENVIRONMENT
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from frontier_data.board_run import _upload, one_line
+from frontier_data.remote import EXTENSIONS_FILE
 
 #: files attached to the run at the same time: an attachment is one small request each, and
 #: the environment's billing may wait on the last of them
@@ -57,6 +59,9 @@ def _summary(
         except ValueError:
             summary = {}
     summary.update(execution_target=request["target"], exit_code=code)
+    with contextlib.suppress(OSError, ValueError):
+        # which version of each extension ran, and from where
+        summary["extensions"] = json.loads((output / EXTENSIONS_FILE).read_text())
     if request.get("usd_per_hour") is not None:
         summary["usd_per_hour"] = request["usd_per_hour"]
     if error:

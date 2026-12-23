@@ -371,6 +371,8 @@ def execute(
         )
         if request.get("extensions"):
             env["FRONTIER_EXTENSIONS"] = str(request["extensions"])
+        report = extensions_in_use(env)
+        (output / EXTENSIONS_FILE).write_text(json.dumps(report, indent=1))
         proc = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,
@@ -406,6 +408,9 @@ def execute(
         reverse = {v: k for k, v in mappings.items()}
         snapshots = Snapshots(output, root, reverse)
         with (output / "remote-tool.log").open("w") as log:
+            for line in _extension_lines(report):
+                snapshots.echo(line)
+                log.write(line)
             for line in proc.stdout:
                 line = replace(line, reverse)
                 snapshots.echo(line)
@@ -436,6 +441,35 @@ def execute(
         readable(archive)
         archive.replace(root / digest)
         return {"protocol": PROTOCOL, "digest": digest, "exit_code": code}
+
+
+#: The extensions a job used, with version and path, beside its other output.
+EXTENSIONS_FILE = "extensions.json"
+
+
+def extensions_in_use(env: dict[str, str]) -> list[dict[str, str]]:
+    """The extensions a tool started with ``env`` loads, asked from the same Python. A
+    runtime that cannot say (an older ``frontier-plugins``) must not stop the job."""
+    try:
+        done = subprocess.run(
+            [sys.executable, "-m", "frontier_data.remote", "extensions", "--json", "[]"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        rows = json.loads(done.stdout.strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def _extension_lines(rows: list[dict[str, str]]) -> list[str]:
+    if not rows:
+        return []
+    from frontier_plugins import loaded
+
+    return [line + "\n" for line in loaded.lines(rows)]
 
 
 def progress(step: str, message: str, done: int = 0, total: int = 0) -> None:
@@ -883,13 +917,63 @@ def stale_image(contract: int, overlay: bool, extras: list[str]) -> str | None:
     )
 
 
+#: Packages a job always runs from the code of the server that sent it, whatever its wheels
+#: hold: the runtime itself.
+RUNTIME_PACKAGES = frozenset(
+    {
+        "frontier",
+        "frontier-agent",
+        "frontier-connectors",
+        "frontier-data",
+        "frontier-deploy",
+        "frontier-eval",
+        "frontier-hub",
+        "frontier-plugins",
+        "frontier-prep",
+        "frontier-train",
+    }
+)
+
+
+def _package_of(source: Path) -> str:
+    """The distribution a ``src`` folder of the sent code holds, from the metadata
+    :func:`pack_code` puts there, else from the name of its package folder."""
+    for info in source.glob("*.dist-info/METADATA"):
+        for line in info.read_text(encoding="utf-8").splitlines():
+            if line.startswith("Name: "):
+                return re.sub(r"[-_.]+", "-", line[6:].strip()).lower()
+    return re.sub(r"[-_.]+", "-", source.parent.name).lower()
+
+
+def module_path(sent: list[str], extra: Path) -> tuple[list[str], list[str]]:
+    """The module path of a job with the server's code (``sent``) and its installed extras,
+    and the packages whose sent copy it leaves out.
+
+    An extension that arrived as a wheel is the version the project installed, so the
+    server's copy of the same package must not come before it. Only wheels that were
+    installed count: one this environment could not install leaves the server's copy in use.
+    The runtime's own packages always come from the server's code. Extensions installed from
+    a git repository keep their place behind the sent code."""
+    try:
+        record = json.loads((extra / ".frontier-extras.json").read_text(encoding="utf-8"))
+        names = [str(n) for n in record.get("extras", [])]
+    except (OSError, ValueError):
+        names = []
+    brought = {_wheel_name(m.group(2)) for n in names if (m := _WHEEL.fullmatch(n))}
+    brought -= RUNTIME_PACKAGES
+    hidden = {entry: _package_of(Path(entry)) for entry in sent if entry}
+    kept = [entry for entry, name in hidden.items() if name not in brought]
+    return [*kept, str(extra)], sorted({n for n in hidden.values() if n in brought})
+
+
 def worker_command(
     root: str, payload: dict[str, Any], code: str | None, extras: list[str]
 ) -> list[str]:
     """The command of a remote job. Without an overlay it starts the worker of the image.
     With one, a shell first unpacks the uploaded code once per digest and puts it in front
     of the image's own packages, so the worker itself and the tool it starts both run the
-    code of the server that sent the job."""
+    code of the server that sent the job. An extension that comes as a wheel runs from that
+    wheel instead (:func:`module_path`)."""
     import shlex
 
     worker = ["-m", "frontier_data.remote", "worker", "--root", root, "--json", json.dumps(payload)]
@@ -913,7 +997,12 @@ def worker_command(
         lines += [
             f'extra=$("$py" -m frontier_data.remote extras --root "$root" '
             f"--json {shlex.quote(json.dumps(extras))} | tail -n 1)",
-            'export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$extra"',
+            # without sent code the runtime of the image decides, and it has no second copy
+            'path=$("$py" -m frontier_data.remote path --root "$extra" --json "[]" | tail -n 1)'
+            if code
+            else 'path="${PYTHONPATH:+$PYTHONPATH:}$extra"',
+            '[ -n "$path" ] || { echo "The module path of this job is empty" >&2; exit 1; }',
+            'export PYTHONPATH="$path"',
             '[ -d "$extra/bin" ] && export PATH="$extra/bin:$PATH"',
         ]
     lines.append('exec "$py" ' + " ".join(shlex.quote(a) for a in worker))
@@ -1994,13 +2083,25 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("worker", "client", "extras"))
+    parser.add_argument("mode", choices=("worker", "client", "extras", "path", "extensions"))
     parser.add_argument("--root", type=Path)
     parser.add_argument("--json", required=True)
     args = parser.parse_args()
     request = json.loads(args.json)
     if args.mode == "extras":
         print(install_extras(args.root, request), flush=True)
+        return
+    if args.mode == "path":
+        path, hidden = module_path(os.environ.get("PYTHONPATH", "").split(os.pathsep), args.root)
+        for name in hidden:
+            # stderr: the last line of stdout is the path the job reads
+            print(f"{name}: this job's own package is used, not the server's", file=sys.stderr)
+        print(os.pathsep.join(path), flush=True)
+        return
+    if args.mode == "extensions":
+        from frontier_plugins import loaded
+
+        print(json.dumps(loaded.extensions()), flush=True)
         return
     if args.mode == "worker":
         # a cancelled job stops its tool and still returns what the tool wrote until then
