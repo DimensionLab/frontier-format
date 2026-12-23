@@ -369,6 +369,8 @@ def execute(
         env.update(
             PYTHONUNBUFFERED="1", FRONTIER_PIPELINE_STEP=request["step"], **{METRICS_ECHO_ENV: "1"}
         )
+        if request.get("extensions"):
+            env["FRONTIER_EXTENSIONS"] = str(request["extensions"])
         proc = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,
@@ -502,6 +504,21 @@ _PLANNED = re.compile(r"^\s*\+\s+(\S+==\S+|\S+ @ \S+)\s*$", re.M)
 _CONFLICT = "No solution found"
 
 
+def _sent_from_here(dist: Any) -> bool:
+    """Whether a job sends this installed distribution from the server's own environment: an
+    extension, and when the server named the job's set (``FRONTIER_EXTENSIONS``), one that is
+    in it without a stored package."""
+    from frontier_plugins import extension_set
+
+    if extension_set.extension_id(dist) is None:
+        return False
+    current = extension_set.current()
+    if current is None:
+        return True
+    found = current.find(str(dist.metadata["Name"]))
+    return found is not None and not found.digest
+
+
 def installed_extensions() -> list[str]:
     """The extensions installed here from a git repository, as requirements pinned to the
     installed commit (`name @ git+https://host/owner/repo.git@<commit>`). A job sent to an
@@ -512,7 +529,7 @@ def installed_extensions() -> list[str]:
 
     out: set[str] = set()
     for dist in metadata.distributions():
-        if not any(ep.group == "frontier.plugins" for ep in dist.entry_points):
+        if not _sent_from_here(dist):
             continue
         try:
             direct = json.loads(dist.read_text("direct_url.json") or "{}")
@@ -542,7 +559,7 @@ def uploaded_extensions() -> list[Path]:
 
     out: set[Path] = set()
     for dist in metadata.distributions():
-        if not any(ep.group == "frontier.plugins" for ep in dist.entry_points):
+        if not _sent_from_here(dist):
             continue
         try:
             direct = json.loads(dist.read_text("direct_url.json") or "{}")
@@ -610,6 +627,30 @@ def _distribution_info(project: Path) -> tuple[str, dict[str, bytes]] | None:
     return folder, files
 
 
+def _left_out_of_code(project: Path) -> bool:
+    """Whether a package of the source checkout stays out of the code a job sends: an
+    extension that is not in the job's set, or that travels as a stored package (the code
+    would come before it on the module path)."""
+    import tomllib
+
+    from frontier_plugins import extension_set
+
+    current = extension_set.current()
+    if current is None:
+        return False
+    try:
+        meta = tomllib.loads(project.read_text()).get("project", {})
+    except (OSError, ValueError):
+        return False
+    name = str(meta.get("name", ""))
+    if "frontier.plugins" not in meta.get("entry-points", {}):
+        return False
+    if extension_set.normalize(name) in current.included:
+        return False
+    found = current.find(name)
+    return found is None or bool(found.digest)
+
+
 def pack_code(packages: Path, archive: Path) -> str:
     """Archive the `src` tree of every package under `packages` as `<package>/src/...`,
     without caches and tests, with fixed metadata: the same code gives the same digest.
@@ -617,6 +658,8 @@ def pack_code(packages: Path, archive: Path) -> str:
     so the runtime finds its plugins on the module path."""
     with tarfile.open(archive, "w", dereference=True) as tar:
         for source in sorted(packages.glob("*/src")):
+            if _left_out_of_code(source.parent / "pyproject.toml"):
+                continue
             info_files = _distribution_info(source.parent / "pyproject.toml")
             if info_files is not None:
                 folder, files = info_files
@@ -1687,6 +1730,9 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
     its run, from the cursor ``state`` a relay before this one saved."""
     import httpx
 
+    from frontier_data import carried
+    from frontier_plugins import extension_set
+
     target = request["target"]
     connections = json.loads(os.environ.get("FRONTIER_REMOTE_ENVIRONMENTS", "{}"))
     connection = connections.get(target)
@@ -1797,8 +1843,9 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
             # from wheels sends no code, and its extensions still have to be there
             if not serverless:
                 wanted = [*(connection.get("extras") or []), *installed_extensions()]
-                for wheel in uploaded_extensions():
-                    digest = digest_file(wheel)
+                sent = [(digest_file(wheel), wheel) for wheel in uploaded_extensions()]
+                sent += carried.wheels(Path(temporary) / "packages") or []
+                for digest, wheel in sent:
                     if not transport.info(digest)["exists"]:
                         print(f"Staging the extension {wheel.name}", flush=True)
                         transport.upload(digest, wheel)
@@ -1808,6 +1855,8 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
                 stale = stale_image(contract, packages is not None, payload.get("extras", []))
                 if stale:
                     raise ValueError(stale)
+            if extension_set.current() is not None:
+                payload["extensions"] = os.environ[extension_set.ENV]
             fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
             if prior.get("fingerprint") == fingerprint and prior.get("target") == target:
                 job = prior["job"]

@@ -20,7 +20,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 API_VERSIONS: dict[str, str] = dict.fromkeys(
     (
@@ -210,6 +210,10 @@ def check_entry_point(ep: Any) -> Compatibility:
 
 
 def require_compatible(ep: Any) -> None:
+    from frontier_plugins.extension_set import refusal
+
+    if reason := refusal(ep):
+        raise IncompatiblePluginError(f"{ep.name}: {reason}")
     result = check_entry_point(ep)
     if not result.compatible:
         raise IncompatiblePluginError(f"{ep.name}: " + "; ".join(result.errors))
