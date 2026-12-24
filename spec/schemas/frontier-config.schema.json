@@ -199,6 +199,42 @@
       "title": "Authentication",
       "type": "object"
     },
+    "billing": {
+      "additionalProperties": false,
+      "description": "Self-service subscriptions that decide an organization's plan (hosted service; needs a server built with the `billing` feature).",
+      "properties": {
+        "provider": {
+          "default": "off",
+          "description": "`off`: no billing routes. `stripe`: organization administrators subscribe to a paid plan with Stripe Checkout (test mode only in this release); needs `entitlements.mode = \"plans\"` and a server built with the `billing` feature. The secret key is the credential `frontier-stripe` (or `FRONTIER_STRIPE_SECRET_KEY`) and the webhook signing secret `frontier-stripe-webhook` (or `FRONTIER_STRIPE_WEBHOOK_SECRET`), never settings.",
+          "enum": [
+            "off",
+            "stripe"
+          ],
+          "title": "Billing provider",
+          "type": "string"
+        },
+        "stripe": {
+          "additionalProperties": false,
+          "properties": {
+            "api_base": {
+              "default": "https://api.stripe.com",
+              "description": "Base URL of the Stripe API; `https` unless the host is a loopback address (tests point it at a local mock).",
+              "title": "Stripe API base URL",
+              "type": "string"
+            },
+            "prices": {
+              "default": {},
+              "description": "Plan id to Stripe price id, for example `{ pro = \"price_...\" }`. A plan without a price cannot be bought.",
+              "title": "Stripe prices of the plans",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "title": "Billing",
+      "type": "object"
+    },
     "client": {
       "additionalProperties": false,
       "description": "How the CLI, the TUI, the SDK and the trainer reach the control plane.",
@@ -207,6 +243,12 @@
           "default": ".frontier",
           "description": "Where the SDK writes run records when no server is reachable. Relative paths are relative to the working directory.",
           "title": "Offline run directory",
+          "type": "string"
+        },
+        "organization": {
+          "default": "",
+          "description": "Id of the organization on the control plane that requests act in, for an account that belongs to more than one (`frontier whoami` shows the one in use). Empty means the account's own organization.",
+          "title": "Organization",
           "type": "string"
         },
         "request_timeout_secs": {
@@ -249,9 +291,10 @@
           "type": "string"
         },
         "default_provider": {
-          "default": "runpod",
-          "description": "Provider used by `frontier cloud up` and `frontier cloud offers` when --provider is not given.",
+          "default": "",
+          "description": "Provider used by `frontier cloud up` and `frontier cloud offers` when --provider is not given. Empty asks for one.",
           "enum": [
+            "",
             "runpod",
             "anyscale",
             "local",
@@ -269,7 +312,8 @@
             "slurm",
             "k8s",
             "runpod",
-            "anyscale"
+            "anyscale",
+            "cloud"
           ],
           "title": "Default target",
           "type": "string"
@@ -306,7 +350,7 @@
         },
         "local_worker_jobs": {
           "default": 2,
-          "description": "How many jobs the built-in local worker runs at the same time. Two lets an inference predict while a model trains on the same machine; 1 runs them one after the other.",
+          "description": "How many jobs the built-in local worker runs at the same time. Two lets an inference predict while a model trains on the same machine; 1 runs them one after the other. Cloud runs it follows do not count: `worker.max_relays` limits them.",
           "minimum": 1.0,
           "title": "Jobs of the built-in worker",
           "type": "integer"
@@ -331,8 +375,8 @@
           "type": "string"
         },
         "registry": {
-          "default": "docker.io/michaltakac",
-          "description": "Registry and path the Frontier images are pulled from. The training image is `<registry>/frontier-trainer:<version>` and the server and worker image `<registry>/frontier:<version>`.",
+          "default": "",
+          "description": "Registry and path the Frontier images are pulled from, for example `registry.example.com/team`. Empty asks for one when a run needs an image. The training image is `<registry>/frontier-trainer:<version>` and the server and worker image `<registry>/frontier:<version>`.",
           "title": "Container registry",
           "type": "string"
         },
@@ -491,6 +535,171 @@
       "title": "Editor",
       "type": "object"
     },
+    "entitlements": {
+      "additionalProperties": false,
+      "description": "Which parts of Frontier each organization may use, from its plan and overrides.",
+      "properties": {
+        "default_plan": {
+          "default": "free",
+          "description": "The plan an organization has until an operator sets another with `frontier-server org plan`. Used when `entitlements.mode = \"plans\"`, and in `licence` mode while the installation has no valid licence.",
+          "enum": [
+            "free",
+            "pro",
+            "enterprise"
+          ],
+          "title": "Plan of a new organization",
+          "type": "string"
+        },
+        "mode": {
+          "default": "unrestricted",
+          "description": "`unrestricted`: every organization may use every part of Frontier (desktop and self-hosted). `plans`: each organization is limited to its plan and its overrides, set with `frontier-server org`. `licence`: every organization has the plan of the installation's licence (the environment variable `FRONTIER_LICENCE`, else the one installed with `frontier-server licence install`); without a valid licence, `entitlements.default_plan`. Overrides still apply, but a grant cannot add what the licence's plan lacks.",
+          "enum": [
+            "unrestricted",
+            "plans",
+            "licence"
+          ],
+          "title": "Plan enforcement",
+          "type": "string"
+        }
+      },
+      "title": "Plans",
+      "type": "object"
+    },
+    "examples": {
+      "additionalProperties": false,
+      "description": "The public interactive examples under /docs/examples/: who may run them, how often, where they run and what they may cost.",
+      "properties": {
+        "allowed_origins": {
+          "default": [],
+          "description": "Web origins (`https://docs.example.com`, exact, no path) whose pages may call the public interactive-examples routes of this server from the browser: list, start a run, read its status and rollout. Their requests are anonymous (no cookies, anonymous quotas). Empty: same origin only. The desktop app adds an origin here when you choose Always; a change applies at once.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Origins allowed to run examples",
+          "type": "array"
+        },
+        "anon_retention_days": {
+          "default": 2,
+          "description": "Days the run log keeps the salted hash of an anonymous visitor's address. Older runs keep no caller. The salt itself changes every UTC day and is never kept past it.",
+          "minimum": 1.0,
+          "title": "Anonymous hash retention (days)",
+          "type": "integer"
+        },
+        "anon_runs_per_day": {
+          "default": 3,
+          "description": "Rollouts one anonymous visitor (one client address) may start per UTC day. Cached results do not count. 0: anonymous visitors only see cached and shipped rollouts.",
+          "minimum": 0.0,
+          "title": "Runs per day, anonymous",
+          "type": "integer"
+        },
+        "cache_dir": {
+          "default": "",
+          "description": "Directory of computed rollouts, one `<cache key>.frr` each. Empty: `examples-cache` in the server's data directory.",
+          "title": "Rollout cache",
+          "type": "string"
+        },
+        "consent_text": {
+          "default": "",
+          "description": "Text the example pages show next to Simulate, for example what is recorded about a run. Empty: none.",
+          "title": "Consent line",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "description": "Offer the interactive examples API under /api/v1/examples/interactive and the runs it starts. Off: those routes answer 404; the static pages under /docs/examples/ still play their shipped default rollouts.",
+          "title": "Interactive examples",
+          "type": "boolean"
+        },
+        "endpoint": {
+          "default": "",
+          "description": "RunPod Serverless endpoint (its id, or its full job-API URL) that runs example rollouts, with the RunPod API key from the credential store. Empty: rollouts run on this machine with `python -m frontier_deploy example-rollout`.",
+          "title": "Serverless endpoint",
+          "type": "string"
+        },
+        "gpu_cost_per_second_usd": {
+          "default": 0.00031,
+          "description": "Price used to estimate the cost of a remote rollout: GPU seconds reported by the job times this. The default is the RunPod Serverless list price of a 24 GB pro worker.",
+          "minimum": 0.0,
+          "title": "GPU price per second (USD)",
+          "type": "number"
+        },
+        "max_concurrent": {
+          "default": 4,
+          "description": "Rollouts queued or running at once, remote and local together; past it new runs are refused as busy.",
+          "minimum": 1.0,
+          "title": "Concurrent runs",
+          "type": "integer"
+        },
+        "max_result_bytes": {
+          "default": 67108864,
+          "description": "Largest rollout file accepted from a job, inline from a remote worker or written by a local one.",
+          "minimum": 1.0,
+          "title": "Largest rollout",
+          "type": [
+            "integer",
+            "string"
+          ]
+        },
+        "monthly_cap_usd": {
+          "default": 0.0,
+          "description": "Estimated spend on remote rollouts per calendar month (UTC) after which new remote runs are refused. 0: no remote runs. Runs on this machine are not counted.",
+          "minimum": 0.0,
+          "title": "Monthly spend cap (USD)",
+          "type": "number"
+        },
+        "privacy_url": {
+          "default": "",
+          "description": "Link to the privacy notice the example pages show. Empty: none.",
+          "title": "Privacy notice",
+          "type": "string"
+        },
+        "profile_questions": {
+          "default": {
+            "industry": {
+              "kind": "text",
+              "label": "Industry",
+              "order": 2
+            },
+            "role": {
+              "kind": "text",
+              "label": "Your role",
+              "order": 1
+            },
+            "simulate": {
+              "kind": "text",
+              "label": "What do you want to simulate?",
+              "order": 3
+            }
+          },
+          "description": "Optional questions offered to a signed-in visitor, by id: `{ label, kind = \"text\" | \"choice\", choices = [...], order }`. Answers are kept per account and every question can be skipped. Empty: no questions.",
+          "title": "Profile questions",
+          "type": "object"
+        },
+        "run_timeout_secs": {
+          "default": 600,
+          "description": "Longest a rollout may take, queue included; past it the run fails and a remote job is cancelled.",
+          "maximum": 86400.0,
+          "minimum": 10.0,
+          "title": "Run timeout (seconds)",
+          "type": "integer"
+        },
+        "user_runs_per_day": {
+          "default": 20,
+          "description": "Rollouts one signed-in account may start per UTC day. Cached results do not count.",
+          "minimum": 0.0,
+          "title": "Runs per day, signed in",
+          "type": "integer"
+        },
+        "user_runs_per_day_by_plan": {
+          "default": {},
+          "description": "With plans enforced (`entitlements.mode`), the daily runs of a signed-in account by the plan id of its organization, for example `{ free = 10, pro = 100 }`. A plan not listed uses `examples.user_runs_per_day`.",
+          "title": "Runs per day by plan",
+          "type": "object"
+        }
+      },
+      "title": "Interactive examples",
+      "type": "object"
+    },
     "hub": {
       "additionalProperties": false,
       "description": "The catalogue of public datasets and how much may be downloaded unasked.",
@@ -633,7 +842,7 @@
     },
     "logging": {
       "additionalProperties": false,
-      "description": "Log verbosity and format. Frontier sends no usage telemetry.",
+      "description": "Log verbosity and format. Frontier sends no usage telemetry; the desktop app sends crash reports only when its user opts in (Settings → This app).",
       "properties": {
         "format": {
           "default": "text",
@@ -660,6 +869,74 @@
         }
       },
       "title": "Logging and telemetry",
+      "type": "object"
+    },
+    "mail": {
+      "additionalProperties": false,
+      "description": "How the control plane sends invitations and notices.",
+      "properties": {
+        "from": {
+          "default": "",
+          "description": "The From address of every message, as `Name <address>` or an address. The SMTP provider must allow sending as it.",
+          "title": "Sender",
+          "type": "string"
+        },
+        "product_name": {
+          "default": "Frontier",
+          "description": "Shown at the top of every message and in subjects.",
+          "title": "Product name in e-mail",
+          "type": "string"
+        },
+        "reply_to": {
+          "default": "",
+          "description": "Where replies go; empty: to the sender.",
+          "title": "Reply-To",
+          "type": "string"
+        },
+        "smtp_host": {
+          "default": "",
+          "description": "For example `smtp.mx.cloudflare.net` (Cloudflare Email Service), `smtp.resend.com` (Resend) or a company relay.",
+          "title": "SMTP host",
+          "type": "string"
+        },
+        "smtp_port": {
+          "default": 465,
+          "description": "465 for implicit TLS, 587 for STARTTLS.",
+          "maximum": 65535.0,
+          "minimum": 1.0,
+          "title": "SMTP port",
+          "type": "integer"
+        },
+        "smtp_tls": {
+          "default": "implicit",
+          "description": "`implicit`: TLS from the first byte (port 465). `starttls`: upgrade required (port 587). `none`: only for a relay on the same host or a trusted network.",
+          "enum": [
+            "implicit",
+            "starttls",
+            "none"
+          ],
+          "title": "SMTP TLS",
+          "type": "string"
+        },
+        "smtp_username": {
+          "default": "",
+          "description": "For example `api_token` (Cloudflare Email Service) or `resend` (Resend). Empty: no authentication.",
+          "title": "SMTP user name",
+          "type": "string"
+        },
+        "transport": {
+          "default": "none",
+          "description": "`none`: no e-mail is sent. `log`: messages are written to the server log instead (development). `smtp`: sent through the SMTP server below; the password is the credential `frontier-smtp` (or `FRONTIER_SMTP_PASSWORD`), never a setting.",
+          "enum": [
+            "none",
+            "log",
+            "smtp"
+          ],
+          "title": "How e-mail leaves the server",
+          "type": "string"
+        }
+      },
+      "title": "E-mail",
       "type": "object"
     },
     "models": {
@@ -950,6 +1227,15 @@
           "title": "Installer",
           "type": "string"
         },
+        "shared_organizations": {
+          "default": [],
+          "description": "Organizations that use every extension of the server's own Python environment without installing it: organization ids, or `any`. Empty on a new installation, where an extension applies once it is installed for a user, a team or an organization. An upgrade sets `any`; `frontier plugins migrate` gives an organization its own installs and takes it off the list.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Organizations on the shared environment",
+          "type": "array"
+        },
         "wheel_dir": {
           "default": "",
           "description": "Directory of plugin wheels to install from instead of an index (air-gapped installations). When set, no index is contacted.",
@@ -1080,7 +1366,8 @@
             "slurm",
             "k8s",
             "runpod",
-            "anyscale"
+            "anyscale",
+            "cloud"
           ],
           "description": "Targets runs may be sent to. Remove `runpod` and `anyscale` to keep every run on your own machines.",
           "items": {
@@ -1090,7 +1377,8 @@
               "slurm",
               "k8s",
               "runpod",
-              "anyscale"
+              "anyscale",
+              "cloud"
             ],
             "type": "string"
           },
@@ -1166,14 +1454,27 @@
           "title": "Cost ceiling per run (USD)",
           "type": "number"
         },
+        "plugin_git_hosts": {
+          "default": [
+            "github.com"
+          ],
+          "description": "Hosts an extension may be installed from by repository link when `policy.plugin_sources` contains `git`: host names (`github.com`, `gitlab.example.com`) or `any`. Links are https:// only and never carry credentials.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed git hosts for extensions",
+          "type": "array"
+        },
         "plugin_sources": {
           "default": [
             "bundled",
             "pypi",
             "index",
-            "wheel_dir"
+            "wheel_dir",
+            "git",
+            "upload"
           ],
-          "description": "Where plugins may be installed from: `bundled` (shipped with the product), `pypi` (the official index), `index` (the configured `plugins.index_url`), `wheel_dir` (the configured wheel directory), a URL or path prefix, or `any`. The default is the official index plus what an administrator configured; a path, wheel or URL named on a command line needs its prefix listed here (or `any`).",
+          "description": "Where plugins may be installed from: `bundled` (shipped with the product), `pypi` (the official index), `index` (the configured `plugins.index_url`), `wheel_dir` (the configured wheel directory), `git` (an https:// repository link on a host of `policy.plugin_git_hosts`), `upload` (an archive uploaded to the server: `frontier plugins install <file> --remote`), a URL or path prefix, or `any`. The default is the official index, GitHub repositories, uploaded archives and what an administrator configured; a path, wheel or other URL named on a command line needs its prefix listed here (or `any`). Remove `git` to refuse installs from repository links, `upload` to refuse uploaded archives.",
           "items": {
             "type": "string"
           },
@@ -1475,9 +1776,21 @@
           "title": "Data directory",
           "type": "string"
         },
+        "database_password_file": {
+          "default": "",
+          "description": "File holding the password of `server.database_url` (mode 0600). `FRONTIER_DATABASE_PASSWORD` takes precedence.",
+          "title": "Database password file",
+          "type": "string"
+        },
+        "database_url": {
+          "default": "",
+          "description": "PostgreSQL 18+ database of the control plane, without its password: postgresql://user@host/db?sslmode=require. The password comes from `FRONTIER_DATABASE_PASSWORD` or `server.database_password_file`. Empty: a private PostgreSQL under `postgres/` next to the database file.",
+          "title": "Database",
+          "type": "string"
+        },
         "db_path": {
           "default": "./frontier.db",
-          "description": "SQLite database of the control plane.",
+          "description": "Where the private PostgreSQL lives (`postgres/` next to this file), and the SQLite database of an older installation, imported once into an empty database.",
           "title": "Database file",
           "type": "string"
         },
@@ -1743,6 +2056,13 @@
           },
           "title": "Labels",
           "type": "array"
+        },
+        "max_relays": {
+          "default": 16,
+          "description": "How many jobs that hand their work to a cloud environment (cloud runs, the GPU part of a field study or a pipeline) a worker follows at the same time, besides the jobs it runs itself (`--max-jobs`, `compute.local_worker_jobs`). Such a job only waits on its environment, so it never takes a training slot.",
+          "minimum": 0.0,
+          "title": "Cloud runs a worker follows at once",
+          "type": "integer"
         },
         "term_grace_secs": {
           "default": 300,
