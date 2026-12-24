@@ -285,7 +285,10 @@ impl Allocation {
                 (node.cpus / nproc).max(1).to_string(),
             );
         } else {
+            // the job asked for no processors. One thread is safe on a worker that knows no
+            // better; the mark tells a newer one that nobody chose it (it knows its machine)
             env.insert("OMP_NUM_THREADS".into(), "1".into());
+            env.insert("FRONTIER_THREADS".into(), "1/1".into());
         }
         if let Some(r) = &self.rendezvous {
             env.insert("MASTER_ADDR".into(), r.master_addr.clone());

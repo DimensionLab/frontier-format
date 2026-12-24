@@ -441,6 +441,13 @@ def execute(
         )
         if request.get("extensions"):
             env["FRONTIER_EXTENSIONS"] = str(request["extensions"])
+        # the machine's own worker may be older than this code and set nothing, or one thread
+        # for a job that asked for no processors; this job is the machine's work
+        from frontier._threads import OWN, limits
+
+        add, said = limits({**env, OWN: os.environ.get(OWN, "")}, afresh=True)
+        env.update(add)
+        print(said, flush=True)
         report = extensions_in_use(env)
         (output / EXTENSIONS_FILE).write_text(json.dumps(report, indent=1))
         proc = subprocess.Popen(
