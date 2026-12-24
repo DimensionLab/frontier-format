@@ -606,8 +606,12 @@ _EXTENSION = re.compile(
 _WHEEL = re.compile(r"wheel:([0-9a-f]{64}):([A-Za-z0-9][A-Za-z0-9._+-]*\.whl)")
 #: A package the installer's dry run would add: `name==version` or `name @ url`.
 _PLANNED = re.compile(r"^\s*\+\s+(\S+==\S+|\S+ @ \S+)\s*$", re.M)
-#: What the installer says when requirements contradict each other or cannot be met.
-_CONFLICT = "No solution found"
+#: What the installer says when requirements contradict each other or cannot be met, and when
+#: a wheel is built for another platform (another system, processor or a newer glibc).
+_CONFLICTS = ("No solution found", "incompatible with the current platform")
+#: The compiled part of the runtime. It is no extension, but a job needs the server's: the
+#: image has an older one or none.
+NATIVE = "frontier-native"
 
 
 def _sent_from_here(dist: Any) -> bool:
@@ -699,6 +703,88 @@ def missing_wheels(sent: Iterable[Path] = ()) -> list[str]:
         for path, (name, version) in sorted(_installed_from_wheels().items())
         if not _readable(path) and normalize(name) not in there
     ]
+
+
+def native_wheel(folder: Path) -> tuple[Path | None, str]:
+    """The server's compiled kernels (:data:`NATIVE`) as a wheel a job can send, and what the
+    job says about it: which build it sends, or why it sends none.
+
+    It is the file the package was installed from when that is still there, else the same
+    wheel put together again in ``folder`` from the installed files, which are checked
+    against their recorded digests. Environments are Linux machines with an x86-64 processor,
+    so a server on another system has nothing to send. The environment's installer checks the
+    wheel's glibc and leaves it out, by name, when the image is too old for it."""
+    import base64
+    import zipfile
+    from importlib import metadata
+    from urllib.parse import unquote, urlparse
+
+    def none(why: str) -> tuple[None, str]:
+        return None, (
+            f"{NATIVE} is not sent with this job: {why}. Compiled solvers and kernels run from "
+            "the environment's image if it has them; without them the slower paths are used."
+        )
+
+    try:
+        dist = metadata.distribution(NATIVE)
+    except metadata.PackageNotFoundError:
+        return none("it is not installed on this server")
+    tags = [
+        line[4:].strip()
+        for line in (dist.read_text("WHEEL") or "").splitlines()
+        if line.startswith("Tag:")
+    ]
+    fitting = [t for t in tags if "linux" in t and t.endswith("x86_64")]
+    if not fitting:
+        return none(f"this server's build is for {', '.join(tags) or 'an unknown platform'}")
+    said = f"Sending {NATIVE} {dist.version} of this server ({fitting[0]})"
+    try:
+        direct = json.loads(dist.read_text("direct_url.json") or "{}")
+    except ValueError:
+        direct = {}
+    if (direct.get("dir_info") or {}).get("editable"):
+        return none("it is installed from a source checkout; install its wheel")
+    url = urlparse(str(direct.get("url", "")))
+    original = Path(unquote(url.path))
+    if url.scheme == "file" and original.suffix == ".whl" and _readable(original):
+        return original, said
+    left = {"RECORD", "INSTALLER", "REQUESTED", "direct_url.json"}
+    contents: dict[str, bytes] = {}
+    for file in dist.files or []:
+        name = file.as_posix()
+        own = file.parent.name.endswith(".dist-info") and file.name in left
+        if own or file.suffix == ".pyc" or name.startswith(("../", "/")):
+            continue
+        try:
+            data = Path(str(dist.locate_file(file))).read_bytes()
+        except OSError as exc:
+            return none(f"its file {name} cannot be read ({exc.strerror})")
+        digest = hashlib.sha256(data).digest()
+        recorded = file.hash
+        if recorded is not None and recorded.mode == "sha256":
+            if base64.urlsafe_b64encode(digest).rstrip(b"=").decode() != recorded.value:
+                return none(f"its file {name} was changed after the installation")
+        contents[name] = data
+    info = next((n.split("/")[0] for n in contents if n.endswith(".dist-info/WHEEL")), "")
+    if not info or not any(n.endswith(".so") for n in contents):
+        return none("its installation is incomplete")
+    record = [
+        f"{name},sha256={base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b'=').decode()}"
+        f",{len(d)}"
+        for name, d in sorted(contents.items())
+    ]
+    contents[f"{info}/RECORD"] = "\n".join([*record, f"{info}/RECORD,,", ""]).encode()
+    head = {t.rsplit("-", 1)[0] for t in fitting}
+    platforms = ".".join(t.rsplit("-", 1)[1] for t in fitting if t.rsplit("-", 1)[0] == min(head))
+    folder.mkdir(parents=True, exist_ok=True)
+    wheel = folder / f"{info.removesuffix('.dist-info')}-{min(head)}-{platforms}.whl"
+    with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as z:
+        # fixed times and order: the same build has the same digest and travels once
+        for name, data in sorted(contents.items(), key=lambda i: (".dist-info/" in i[0], i[0])):
+            entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            entry.compress_type, entry.external_attr = zipfile.ZIP_DEFLATED, 0o644 << 16
+            z.writestr(entry, data)
+    return wheel, said
 
 
 def _readable(path: Path) -> bool:
@@ -946,6 +1032,11 @@ def install_extras(root: Path, names: list[str]) -> Path:
     return target
 
 
+def _conflicts(error: str) -> bool:
+    """Whether the installer stopped because a requirement cannot be met here."""
+    return any(sign in " ".join(error.split()) for sign in _CONFLICTS)
+
+
 def _unresolvable(
     base: list[str], fixed: list[str], carried: dict[str, str], error: str
 ) -> dict[str, str]:
@@ -956,18 +1047,19 @@ def _unresolvable(
     extras the job names, which have to resolve; ``carried`` maps an extension's name in
     the job to its requirement. Extensions are added one at a time until none more fits, so
     one that needs another is tried again once that one is in. Empty when the failure is not
-    a conflict between requirements (a network or git error), or the named extras fail."""
+    a conflict between requirements or platforms (a network or git error), or the named extras
+    fail."""
     import subprocess
 
     def conflict(specs: list[str]) -> str:
         plan = subprocess.run([*base, "--dry-run", *specs], capture_output=True, text=True)
         if plan.returncode == 0:
             return ""
-        if _CONFLICT not in plan.stderr:
+        if not _conflicts(plan.stderr):
             raise ValueError(f"Cannot resolve the extras: {plan.stderr.strip()[-800:]}")
         return " ".join(plan.stderr.split())[-400:]
 
-    if _CONFLICT not in error or not carried or (fixed and conflict(fixed)):
+    if not _conflicts(error) or not carried or (fixed and conflict(fixed)):
         return {}
     kept: list[str] = []
     waiting = dict(carried)
@@ -2107,11 +2199,23 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
                 wanted = [*(connection.get("extras") or []), *installed_extensions()]
                 sent = [(digest_file(wheel), wheel) for wheel in uploaded_extensions()]
                 sent += carried.wheels(Path(temporary) / "packages") or []
+                # an image too old to install wheels keeps what it has; its jobs still run
+                able = packages is not None or contract >= RUNTIME_CONTRACT
+                native, said = native_wheel(Path(temporary) / "native")
+                if native is not None and not able:
+                    native = None
+                    said = (
+                        f"{NATIVE} is not sent with this job: the environment's image (runtime "
+                        f"contract {contract}) cannot install it and keeps its own, if it has one."
+                    )
+                print(said, flush=True)
+                if native is not None:
+                    sent.append((digest_file(native), native))
                 for missing in missing_wheels(wheel for _, wheel in sent):
                     print(missing, flush=True)
                 for digest, wheel in sent:
                     if not transport.info(digest)["exists"]:
-                        print(f"Staging the extension {wheel.name}", flush=True)
+                        print(f"Staging the package {wheel.name}", flush=True)
                         transport.upload(digest, wheel)
                     wanted.append(f"wheel:{digest}:{wheel.name}")
                 if wanted:

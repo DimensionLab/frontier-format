@@ -1645,3 +1645,123 @@ def test_leftovers_of_killed_runners_and_old_transfers_are_removed(tmp_path):
     remote.tidy(tmp_path, {"a" * 64}, low=1 << 62)
     # what this job uses and what is recent stay
     assert names["a"].exists() and names["c"].exists() and not names["b"].exists()
+
+
+def _install_native(site: Path, tag: str, *, direct: dict | None = None) -> Path:
+    """A `frontier-native` as an installer leaves it, without its wheel file."""
+    import base64
+    import hashlib
+
+    info = "frontier_native-9.9.9.dist-info"
+    files = {
+        "frontier_native/__init__.py": b"BUILD = 'server'\n",
+        "frontier_native/frontier_native.abi3.so": b"\x7fELF not really",
+        f"{info}/METADATA": b"Metadata-Version: 2.1\nName: frontier-native\nVersion: 9.9.9\n",
+        f"{info}/WHEEL": f"Wheel-Version: 1.0\nRoot-Is-Purelib: false\nTag: {tag}\n".encode(),
+    }
+    rows = []
+    for name, data in files.items():
+        (site / name).parent.mkdir(parents=True, exist_ok=True)
+        (site / name).write_bytes(data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        rows.append(f"{name},sha256={digest},{len(data)}")
+    rows += [f"{info}/INSTALLER,,", f"{info}/RECORD,,"]
+    (site / info / "INSTALLER").write_text("uv")
+    (site / info / "RECORD").write_text("\n".join(rows) + "\n")
+    if direct is not None:
+        (site / info / "direct_url.json").write_text(json.dumps(direct))
+    return site / info
+
+
+@pytest.fixture
+def native_site(tmp_path, monkeypatch):
+    """A folder in front of the module path, so that its `frontier-native` is the one found."""
+    site = tmp_path / "native-site"
+    site.mkdir()
+    monkeypatch.syspath_prepend(str(site))
+    return site
+
+
+def test_the_servers_native_kernels_travel_as_the_wheel_they_were(native_site, tmp_path):
+    import hashlib
+    import zipfile
+
+    from frontier_data import remote
+
+    _install_native(native_site, "cp311-abi3-manylinux_2_34_x86_64")
+    wheel, said = remote.native_wheel(tmp_path / "a")
+    assert wheel is not None and wheel.name == (
+        "frontier_native-9.9.9-cp311-abi3-manylinux_2_34_x86_64.whl"
+    )
+    assert "Sending frontier-native 9.9.9" in said
+    assert remote._WHEEL.fullmatch(f"wheel:{'0' * 64}:{wheel.name}")
+    with zipfile.ZipFile(wheel) as z:
+        names = z.namelist()
+        assert not [n for n in names if n.endswith(("INSTALLER", "direct_url.json"))]
+        record = z.read("frontier_native-9.9.9.dist-info/RECORD").decode()
+        assert all(f"{n}," in record for n in names)
+    # the same installation gives the same digest: it is uploaded once
+    again, _ = remote.native_wheel(tmp_path / "b")
+    assert again is not None and again.read_bytes() == wheel.read_bytes()
+    # the original file is taken when it is still there
+    original = tmp_path / "kept" / wheel.name
+    original.parent.mkdir()
+    original.write_bytes(b"the original")
+    _install_native(
+        native_site, "cp311-abi3-manylinux_2_34_x86_64", direct={"url": original.as_uri()}
+    )
+    assert remote.native_wheel(tmp_path / "c")[0] == original
+    assert hashlib.sha256(original.read_bytes()).hexdigest() == remote.digest_file(original)
+
+
+def test_a_job_says_why_it_sends_no_native_kernels(native_site, tmp_path, monkeypatch):
+    from importlib import metadata
+
+    from frontier_data import remote
+
+    _install_native(native_site, "cp311-abi3-macosx_11_0_arm64")
+    wheel, said = remote.native_wheel(tmp_path)
+    assert wheel is None and "is not sent" in said and "macosx_11_0_arm64" in said
+    assert "slower paths" in said
+    # a file changed since the installation is not passed on
+    _install_native(native_site, "cp311-abi3-manylinux_2_34_x86_64")
+    (native_site / "frontier_native" / "frontier_native.abi3.so").write_bytes(b"other")
+    wheel, said = remote.native_wheel(tmp_path)
+    assert wheel is None and "was changed after the installation" in said
+    editable = {"url": "file:///src/crates/frontier-py", "dir_info": {"editable": True}}
+    _install_native(native_site, "cp311-abi3-manylinux_2_34_x86_64", direct=editable)
+    assert "source checkout" in remote.native_wheel(tmp_path)[1]
+
+    def nowhere(name: str) -> None:
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "distribution", nowhere)
+    assert "not installed on this server" in remote.native_wheel(tmp_path)[1]
+
+
+def test_native_kernels_for_another_platform_are_left_out_by_name(
+    native_site, tmp_path, monkeypatch, capsys
+):
+    """An image with an older glibc: the job runs without the wheel and names it."""
+    import shutil
+
+    from frontier_data import remote
+
+    if not shutil.which("uv"):
+        pytest.skip("installing needs uv")
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    transfers = tmp_path / "env" / "transfers"
+    transfers.mkdir(parents=True)
+    _install_native(native_site, "cp311-abi3-manylinux_2_99_x86_64")
+    wheel, _ = remote.native_wheel(tmp_path)
+    assert wheel is not None
+    digest = remote.digest_file(wheel)
+    shutil.copyfile(wheel, transfers / digest)
+    other = _extension_wheel(tmp_path / "wheels", "acme-fits", [])
+    fits = f"wheel:{remote.digest_file(other)}:{other.name}"
+    shutil.copyfile(other, transfers / remote.digest_file(other))
+    target = remote.install_extras(transfers, [f"wheel:{digest}:{wheel.name}", fits])
+    assert (target / "acme_fits").is_dir() and not (target / "frontier_native").exists()
+    err = capsys.readouterr().err
+    assert f"{wheel.name} is left out of this job" in err
+    assert "current platform" in err
