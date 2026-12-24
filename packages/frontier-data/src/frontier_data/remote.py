@@ -764,19 +764,25 @@ def _left_out_of_code(project: Path, elsewhere: set[str]) -> bool:
     the installed version of an extension whatever its source, and the sent code comes first
     on the module path: so an extension is left out when it is not in the job's set, when it
     travels as a stored package, and when the server's environment has it from a repository
-    or a wheel (``elsewhere``) and not from this checkout."""
+    or a wheel (``elsewhere``) and not from this checkout. A package that is private
+    (``private = true`` in ``[tool.frontier]``) stays out unless the set names it: neither an
+    organisation that shares the server's extensions nor a job without a set brings it."""
     import tomllib
 
     from frontier_plugins import extension_set
 
     current = extension_set.current()
-    if current is None:
-        return False
     try:
-        meta = tomllib.loads(project.read_text()).get("project", {})
+        doc = tomllib.loads(project.read_text())
     except (OSError, ValueError):
         return False
+    meta = doc.get("project", {})
     name = str(meta.get("name", ""))
+    if doc.get("tool", {}).get("frontier", {}).get("private") is True:
+        found = None if current is None else current.find(name)
+        return found is None or bool(found.digest) or extension_set.normalize(name) in elsewhere
+    if current is None:
+        return False
     if "frontier.plugins" not in meta.get("entry-points", {}):
         return False
     if extension_set.normalize(name) in current.included:
