@@ -583,6 +583,15 @@ def test_uploaded_extension_wheels_are_listed_and_installed_by_digest(tmp_path, 
     (meta / "direct_url.json").write_text(_json.dumps({"url": wheel.as_uri(), "archive_info": {}}))
     monkeypatch.syspath_prepend(str(site))
     assert wheel in remote.uploaded_extensions()
+    assert not [m for m in remote.missing_wheels() if "acme-upload" in m]
+    # gone: the job says so, unless another wheel brings the package
+    kept = wheel.rename(tmp_path / "kept.whl")
+    assert wheel not in remote.uploaded_extensions()
+    (said,) = [m for m in remote.missing_wheels() if "acme-upload" in m]
+    assert "acme-upload 0.1.0+dev7 is installed on this server" in said and str(wheel) in said
+    other = Path("elsewhere/acme_upload-0.2.0-py3-none-any.whl")
+    assert not [m for m in remote.missing_wheels([other]) if "acme-upload" in m]
+    kept.rename(wheel)
     # a wheel in a folder this account cannot open is left out instead of failing the run
     wheels.chmod(0)
     try:

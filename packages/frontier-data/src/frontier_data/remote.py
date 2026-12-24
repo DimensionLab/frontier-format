@@ -23,6 +23,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -654,15 +655,13 @@ def installed_extensions() -> list[str]:
     return sorted(out)
 
 
-def uploaded_extensions() -> list[Path]:
-    """The extensions installed here from a wheel file (an uploaded archive or a dev build),
-    as the wheel paths, when the file is still there. A job sent to an environment sends
-    these wheels and installs them there, like the git extensions of
-    :func:`installed_extensions`."""
+def _installed_from_wheels() -> dict[Path, tuple[str, str]]:
+    """The wheel files the extensions of this environment were installed from, with the name
+    and version of each. The file may be gone."""
     from importlib import metadata
     from urllib.parse import unquote, urlparse
 
-    out: set[Path] = set()
+    out: dict[Path, tuple[str, str]] = {}
     for dist in metadata.distributions():
         if not _sent_from_here(dist):
             continue
@@ -674,13 +673,32 @@ def uploaded_extensions() -> list[Path]:
         if url.scheme != "file" or (direct.get("dir_info") or {}).get("editable"):
             continue
         path = Path(unquote(url.path))
-        if (
-            path.suffix == ".whl"
-            and _readable(path)
-            and _WHEEL.fullmatch(f"wheel:{'0' * 64}:{path.name}")
-        ):
-            out.add(path)
-    return sorted(out)
+        if path.suffix == ".whl" and _WHEEL.fullmatch(f"wheel:{'0' * 64}:{path.name}"):
+            out[path] = (str(dist.metadata["Name"]), dist.version)
+    return out
+
+
+def uploaded_extensions() -> list[Path]:
+    """The extensions installed here from a wheel file (an uploaded archive or a dev build),
+    as the wheel paths, when the file is still there. A job sent to an environment sends
+    these wheels and installs them there, like the git extensions of
+    :func:`installed_extensions`; :func:`missing_wheels` names the others."""
+    return sorted(path for path in _installed_from_wheels() if _readable(path))
+
+
+def missing_wheels(sent: Iterable[Path] = ()) -> list[str]:
+    """What a job has to say about the extensions of this server it cannot send: their wheel
+    file is gone or cannot be read, and none of the ``sent`` wheels holds the same package. What
+    depends on such an extension is left out on the environment too."""
+    from frontier_plugins.extension_set import normalize
+
+    there = {_wheel_name(wheel.name) for wheel in sent}
+    return [
+        f"The extension {name} {version} is installed on this server, but its file {path} is gone"
+        " or cannot be read, so this job runs without it. Install the extension again."
+        for path, (name, version) in sorted(_installed_from_wheels().items())
+        if not _readable(path) and normalize(name) not in there
+    ]
 
 
 def _readable(path: Path) -> bool:
@@ -2083,6 +2101,8 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
                 wanted = [*(connection.get("extras") or []), *installed_extensions()]
                 sent = [(digest_file(wheel), wheel) for wheel in uploaded_extensions()]
                 sent += carried.wheels(Path(temporary) / "packages") or []
+                for missing in missing_wheels(wheel for _, wheel in sent):
+                    print(missing, flush=True)
                 for digest, wheel in sent:
                     if not transport.info(digest)["exists"]:
                         print(f"Staging the extension {wheel.name}", flush=True)
