@@ -409,6 +409,8 @@ def test_an_uploaded_wheel_wins_over_the_servers_copy(
     # the runtime's own code travels too, so the pod-side commands are the ones under test
     here = remote.code_root()
     assert here is not None
+    if not (here / "frontier").is_dir():
+        pytest.skip("the SDK's source is not beside this package")
     for own in ("frontier-data", "frontier-plugins", "frontier"):
         shutil.copytree(
             here / own, packages / own, ignore=shutil.ignore_patterns("tests", "__pycache__")
@@ -819,6 +821,7 @@ def test_the_remote_log_is_printed_as_it_is_written(capsys):
 
 def test_model_file_input_keeps_its_name_and_changes_come_back(tmp_path):
     # The model-file check reads the suffix; a file input used to arrive named "file".
+    pytest.importorskip("frontier_train")
     source = tmp_path / "source" / "extras.py"
     source.parent.mkdir()
     source.write_text(
