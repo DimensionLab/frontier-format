@@ -266,7 +266,7 @@ Every command prints JSON with `--json`; exit codes: 0 ok, 1 error, 2 blocked (p
 
 ## 8. Server / app contract (to implement; not part of this package)
 
-Endpoints over `docs/spec/api.md`:
+Endpoints of the server:
 
 - `GET /datasets/{id}/versions` -> `log`; `GET …/versions/{v}` -> version record;
   `GET …/versions/{a}/diff/{b}` -> section 5; `POST …/versions/{v}/revert`;

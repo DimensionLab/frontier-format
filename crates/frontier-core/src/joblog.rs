@@ -2,8 +2,7 @@
 //! Log records for job logs: what the worker and the server themselves write into the
 //! log of a job, as JSON lines
 //! (`{"ts", "level", "logger", "step"?, "message", "fields"?}`), the form the tools a job
-//! runs use too (`frontier_data.joblog`) and the log pages read (`docs/spec/api.md`, "Job
-//! and step logs as pages"). What a process prints on its own console is not this: that
+//! runs use too (`frontier_data.joblog`) and the log pages read. What a process prints on its own console is not this: that
 //! stays text for the person at the terminal.
 
 use serde_json::{Map, Value, json};

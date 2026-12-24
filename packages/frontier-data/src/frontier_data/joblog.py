@@ -6,9 +6,9 @@ A tool that runs as a job of a worker writes its log as JSON lines, one record p
     {"ts": "2026-10-13T08:35:12.500Z", "level": "info", "logger": "frontier_train",
      "step": "train", "message": "epoch 3 of 10", "fields": {"loss": 0.12}}
 
-so the log of a job can be filtered by level, tool and step without guessing at text
-(``docs/spec/api.md``, "Job and step logs as pages"). The same tool in a terminal prints
-what it always printed: records are for logs, not for people at a prompt.
+so the log of a job can be filtered by level, tool and step without guessing at text. The
+same tool in a terminal prints what it always printed: records are for logs, not for people at
+a prompt.
 
 Which of the two applies is :func:`job_mode`: the setting ``FRONTIER_LOG_FORMAT``
 (``json`` or ``text``) when it is set, else JSON exactly when the process is a job
@@ -32,7 +32,7 @@ FORMAT_ENV = "FRONTIER_LOG_FORMAT"
 JOB_ENV = "FRONTIER_JOB_ID"
 STEP_ENV = "FRONTIER_PIPELINE_STEP"
 CONSOLE_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
-#: the level words of a record (``docs/spec/api.md``: trace, debug, info, warn, error)
+#: the level words of a record: trace, debug, info, warn, error
 LEVELS = {
     "DEBUG": "debug",
     "INFO": "info",

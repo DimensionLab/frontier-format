@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Notifications: what the server tells a person about things that happened while they
 //! were looking elsewhere, and what the app shows as toasts and in its notification
-//! centre. One vocabulary for both sides (`docs/spec/api.md`, "Notifications").
+//! centre. One vocabulary for both sides.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

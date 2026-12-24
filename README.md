@@ -55,8 +55,6 @@ Python plugins use entry points (`frontier.connectors`, ...); see
 
 | Repository | What it is |
 |---|---|
-| [deflate-stream](https://github.com/DimensionLab/deflate-stream) | Incremental raw DEFLATE with borrowed buffers and explicit payload limits. |
-| [isal-stream](https://github.com/DimensionLab/isal-stream) | Bounded ISA-L compression and ZIP streaming with optional Python bindings. |
 | [arrayroute](https://github.com/DimensionLab/arrayroute) | Bounded scientific array selection and measured storage query planning. |
 | **frontier-format** (this repository) | Frontier data model and dataset format: the frontier-dataset specification, the plugin contract, and reference readers/writers in Rust and Python. |
 | [frontier-connectors](https://github.com/DimensionLab/frontier-connectors) | Connector plugins that turn CFD/CAE solver output (OpenFOAM, VTK, Fluent, STAR-CCM+, CGNS, LS-DYNA, ...) into Frontier datasets. Write your own in an afternoon. |

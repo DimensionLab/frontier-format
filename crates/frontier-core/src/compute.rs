@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Compute allocation: what a job asks for (`ComputeRequest`), what the control plane hands
 //! a worker (`Allocation`), and the device topology a worker reports. The pools themselves
-//! are configuration (`frontier-config::compute`); see the JobSpec section of
-//! docs/spec/api.md.
+//! are configuration (`frontier-config::compute`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

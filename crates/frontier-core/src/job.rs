@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Job specs and job records (see docs/spec/api.md, "JobSpec").
+//! Job specs and job records.
 
 use crate::compute::{Allocation, ComputeRequest};
 use crate::ids::{JobId, RunId};
@@ -153,7 +153,7 @@ pub struct JobSpec {
     /// Run this job will log to, if known up front.
     #[serde(default)]
     pub run_id: Option<RunId>,
-    /// Pool, role, GPUs and nodes (docs/spec/api.md, JobSpec); `{}` = automatic.
+    /// Pool, role, GPUs and nodes; `{}` = automatic.
     #[serde(default, skip_serializing_if = "ComputeRequest::is_auto")]
     pub compute: ComputeRequest,
     /// Model files (code) the job loads. Absent in documents written before the field
