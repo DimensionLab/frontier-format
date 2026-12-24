@@ -32,6 +32,7 @@ them. Without a server the lines are simply part of the output.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -1012,7 +1013,7 @@ class BoardRun:
                 str(self.info.get("project") or "frontier-train")
             )
             name = f"{_slug(str(self.info.get('board') or 'board'))}-{step}"
-            return str(client.create_run(str(project), name, config, tags)["id"])
+            run_id = str(client.create_run(str(project), name, config, tags)["id"])
         except Exception as exc:  # noqa: BLE001 - best effort, the step goes on
             say(
                 f"no run on the server holds the results of {step}: {one_line(str(exc))}",
@@ -1020,6 +1021,12 @@ class BoardRun:
                 "warn",
             )
             return ""
+        job = os.environ.get("FRONTIER_JOB_ID")
+        if job:
+            # the server ends the run with this job if nobody else does
+            with contextlib.suppress(Exception):
+                client.patch_run(run_id, summary={"job_id": job})
+        return run_id
 
     def _finish(self, run_id: str, summary: dict[str, Any]) -> None:
         server = os.environ.get("FRONTIER_SERVER")

@@ -386,6 +386,12 @@
           "title": "Rendering pool",
           "type": "string"
         },
+        "send_kernels": {
+          "default": false,
+          "description": "Whether a job on a cloud environment gets this server's `frontier-native` (compiled kernels, a binary) and installs it there. Off: nothing is sent, the job's log says so, and the environment uses the build of its image if it has one, else slower paths.",
+          "title": "Send compiled kernels with cloud jobs",
+          "type": "boolean"
+        },
         "worker_image": {
           "default": "",
           "description": "Container image `frontier cloud up` starts on a rented instance. Empty uses `<compute.registry>/frontier:<version>`.",
@@ -1806,6 +1812,20 @@
           "description": "Hand credentials stored on the server to the jobs that ask for them when a worker claims the job. When off, jobs only see what the worker's own environment provides.",
           "title": "Give credentials to jobs",
           "type": "boolean"
+        },
+        "run_lost_after_min": {
+          "default": 60,
+          "description": "A run that shows no sign of life for this long, and that no job, relay or cloud environment of this server works on, ends as failed with the time of its last sign. Nothing is stopped or removed: the run continues as soon as its process reports again. 0 leaves such runs as they are.",
+          "minimum": 0.0,
+          "title": "End a silent run after (minutes)",
+          "type": "integer"
+        },
+        "run_lost_after_quiet_min": {
+          "default": 1440,
+          "description": "The time for clients that do not announce signs of life: an older SDK, a script over HTTP. They report nothing while they compile or load data. 0 never ends their runs.",
+          "minimum": 0.0,
+          "title": "End a silent run of an older client after (minutes)",
+          "type": "integer"
         },
         "service_idle_release_min": {
           "default": 0,
