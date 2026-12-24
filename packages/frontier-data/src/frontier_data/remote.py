@@ -709,7 +709,9 @@ def native_wheel(folder: Path) -> tuple[Path | None, str]:
     """The server's compiled kernels (:data:`NATIVE`) as a wheel a job can send, and what the
     job says about it: which build it sends, or why it sends none.
 
-    It is the file the package was installed from when that is still there, else the same
+    Nothing is sent unless the server's setting ``compute.send_kernels`` is on: the package
+    holds compiled code that then leaves the server with every job. With it on, it is the
+    file the package was installed from when that is still there, else the same
     wheel put together again in ``folder`` from the installed files, which are checked
     against their recorded digests. Environments are Linux machines with an x86-64 processor,
     so a server on another system has nothing to send. The environment's installer checks the
@@ -725,6 +727,11 @@ def native_wheel(folder: Path) -> tuple[Path | None, str]:
             "the environment's image if it has them; without them the slower paths are used."
         )
 
+    from frontier.config import get_config
+
+    # asked first: with the setting off nothing of the package is read, packed or sent
+    if not get_config().bool("compute.send_kernels"):
+        return none("the setting compute.send_kernels is off")
     try:
         dist = metadata.distribution(NATIVE)
     except metadata.PackageNotFoundError:

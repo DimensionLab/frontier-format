@@ -1679,7 +1679,38 @@ def native_site(tmp_path, monkeypatch):
     site = tmp_path / "native-site"
     site.mkdir()
     monkeypatch.syspath_prepend(str(site))
+    _send_kernels(monkeypatch, "true")
     return site
+
+
+def _send_kernels(monkeypatch, value: str | None) -> None:
+    """A server whose only setting is this variable, whatever this machine has set."""
+    from frontier import config
+
+    loaded = config.load(env={} if value is None else {"FRONTIER_COMPUTE__SEND_KERNELS": value})
+    monkeypatch.setattr(config, "get_config", lambda: loaded)
+
+
+def test_no_native_kernels_leave_the_server_unless_it_is_set_so(native_site, tmp_path, monkeypatch):
+    """Off by default, whatever is installed: also with the wheel file still there."""
+    from importlib import metadata
+
+    from frontier_data import remote
+
+    wheel = tmp_path / "frontier_native-9.9.9-cp311-abi3-manylinux_2_34_x86_64.whl"
+    wheel.write_bytes(b"the original")
+    _install_native(native_site, "cp311-abi3-manylinux_2_34_x86_64", direct={"url": wheel.as_uri()})
+    assert remote.native_wheel(tmp_path / "on")[0] == wheel
+
+    def unread(name: str) -> None:
+        raise AssertionError("the package was looked at although the setting is off")
+
+    monkeypatch.setattr(metadata, "distribution", unread)
+    for value in (None, "false"):
+        _send_kernels(monkeypatch, value)
+        sent, said = remote.native_wheel(tmp_path / "off")
+        assert sent is None and not (tmp_path / "off").exists()
+        assert "is not sent with this job: the setting compute.send_kernels is off" in said
 
 
 def test_the_servers_native_kernels_travel_as_the_wheel_they_were(native_site, tmp_path):
