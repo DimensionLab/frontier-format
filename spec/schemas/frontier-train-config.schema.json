@@ -571,6 +571,11 @@
           "title": "Log Every",
           "type": "integer"
         },
+        "log_seconds": {
+          "default": 0.0,
+          "title": "Log Seconds",
+          "type": "number"
+        },
         "topology_every": {
           "default": 100,
           "title": "Topology Every",

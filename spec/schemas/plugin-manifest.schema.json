@@ -17,6 +17,7 @@
         "dashboard",
         "data-adapter",
         "exporter",
+        "framework",
         "geometry",
         "host",
         "importer",
@@ -114,6 +115,63 @@
             }
           }
         }
+      }
+    },
+    "templates": {
+      "type": "object",
+      "description": "Project templates the app's gallery offers while the plugin is installed and enabled.",
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9-]*$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title",
+          "config"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "summary": {
+            "type": "string"
+          },
+          "board": {
+            "type": "string",
+            "enum": [
+              "learned-solver",
+              "design-study",
+              "view"
+            ],
+            "default": "learned-solver"
+          },
+          "config": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]+(/[a-z0-9_-]+)?$",
+            "description": "<collection>/<config name>"
+          },
+          "view": {
+            "type": "string",
+            "description": "The plugin's view that board 'view' opens."
+          },
+          "artifact": {
+            "type": "string",
+            "description": "The run's file which that view shows."
+          }
+        }
+      }
+    },
+    "frameworks": {
+      "type": "object",
+      "description": "Physics-AI frameworks: id = the package that holds its framework.toml.",
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9-]*$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[A-Za-z_]\\w*(\\.[A-Za-z_]\\w*)*$"
       }
     },
     "vendor": {
@@ -233,6 +291,7 @@
         "file-format",
         "importer",
         "other",
+        "physics-ml",
         "solver",
         ""
       ]
@@ -262,60 +321,24 @@
     },
     "solvers": {
       "type": "object",
-      "additionalProperties": {
-        "type": "string",
-        "pattern": "^[A-Za-z0-9_.]+:[A-Za-z0-9_.]+$"
-      },
+      "description": "Learned-solver architectures (entry-point group frontier.solvers): id = \"module:attribute\".",
       "propertyNames": {
         "pattern": "^[a-z0-9][a-z0-9-]*$"
       },
-      "description": "Learned-solver architectures: id = \"module:attribute\" (entry-point group frontier.solvers)."
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.]+:[A-Za-z0-9_.]+$"
+      }
     },
     "problems": {
       "type": "object",
+      "description": "Physics problem collections defined by their energy (frontier.problems): id = \"module:attribute\".",
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9-]*$"
+      },
       "additionalProperties": {
         "type": "string",
         "pattern": "^[A-Za-z0-9_.]+:[A-Za-z0-9_.]+$"
-      },
-      "propertyNames": {
-        "pattern": "^[a-z0-9][a-z0-9-]*$"
-      },
-      "description": "Physics problem collections defined by their energy: id = \"module:attribute\" (frontier.problems)."
-    },
-    "templates": {
-      "type": "object",
-      "description": "Project templates the app's gallery offers while the plugin is installed and enabled.",
-      "propertyNames": {
-        "pattern": "^[a-z0-9][a-z0-9-]*$"
-      },
-      "additionalProperties": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "title",
-          "config"
-        ],
-        "properties": {
-          "title": {
-            "type": "string",
-            "minLength": 1
-          },
-          "summary": {
-            "type": "string"
-          },
-          "board": {
-            "type": "string",
-            "enum": [
-              "learned-solver"
-            ],
-            "default": "learned-solver"
-          },
-          "config": {
-            "type": "string",
-            "pattern": "^[a-z0-9_]+(/[a-z0-9_-]+)?$",
-            "description": "<problem collection>/<config name>"
-          }
-        }
       }
     }
   },
@@ -348,6 +371,14 @@
         "flag": {
           "type": "string",
           "default": ""
+        },
+        "extra": {
+          "type": "string",
+          "description": "The extra of the plugin that installs it."
+        },
+        "requirement": {
+          "type": "string",
+          "description": "Its requirement in that extra."
         }
       },
       "additionalProperties": false,
