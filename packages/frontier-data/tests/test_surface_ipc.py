@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 import numpy as np
-import pyarrow as pa
 import pytest
 
-from frontier_data.surface_ipc import write_surface_ipc
+pa = pytest.importorskip("pyarrow")
+
+from frontier_data.surface_ipc import write_surface_ipc  # noqa: E402
 
 
 def test_surface_ipc_preserves_geometry_association_components_and_units(tmp_path):
