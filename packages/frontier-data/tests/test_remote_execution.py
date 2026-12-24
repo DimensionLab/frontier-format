@@ -71,6 +71,41 @@ def test_worker_executes_tool_and_returns_verifiable_archive(tmp_path):
     assert json.loads((source / "manifest.json").read_text())["path"] == str(source)
 
 
+def test_a_run_whose_extension_needs_a_newer_frontier_ends_before_its_tool(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    info = site / "acme-1.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: acme\nVersion: 1.0\n")
+    (info / "entry_points.txt").write_text(
+        "[frontier.plugins]\nacme = acme\n[frontier_train.tasks]\nstudy = acme:run\n"
+    )
+    (site / "acme").mkdir()
+    (site / "acme/__init__.py").write_text("raise RuntimeError('loaded')\n")
+    (site / "acme/plugin.toml").write_text(
+        'id = "acme"\nkind = "solver"\nversion = "1.0"\n[api]\nsdk = ">=99"\n'
+    )
+    monkeypatch.setenv("PYTHONPATH", f"{site}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"task": "study"}))
+    archive = tmp_path / "config.tar"
+    digest = pack(config, archive)
+    archive.rename(tmp_path / digest)
+    request = {
+        "protocol": 1,
+        "inputs": [{"path": str(config), "digest": digest, "file": True}],
+        "argv": ["python", "-m", "frontier_train", "train", "--config", str(config)],
+        "output": "/original/output",
+        "step": "train",
+    }
+    # a result like any failed tool's, so the relay does not start the job again
+    result = execute(request, tmp_path)
+    assert result["exit_code"] == 1
+    unpack(tmp_path / result["digest"], tmp_path / "result")
+    log = (tmp_path / "result/remote-tool.log").read_text().strip().splitlines()
+    assert log[-1].startswith("acme 1.0: It needs the Frontier SDK >=99, and this environment runs")
+    assert "loaded" not in "".join(log)
+
+
 def test_input_discovery_includes_nested_json_and_overrides(tmp_path):
     checkpoint = tmp_path / "model.pt"
     checkpoint.touch()

@@ -7,7 +7,7 @@ requires-python = ">=3.11,<3.14"
 license = "Apache-2.0"
 dependencies = [
   "arrayroute>=0.1.87,<0.2",
-  "frontier-plugins>=1.8,<2",
+  "frontier-plugins>=1.9,<2",
   "scipy>=1.13",
   "numpy>=1.26",
   "pydantic>=2.10",

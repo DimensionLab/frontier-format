@@ -5,7 +5,7 @@ import argparse
 import json
 from importlib.metadata import entry_points
 
-from frontier_plugins import API_VERSIONS, ENTRY_POINT_APIS, check_entry_point
+from frontier_plugins import ENTRY_POINT_APIS, check_entry_point, host_apis
 
 
 def main() -> int:
@@ -37,7 +37,7 @@ def main() -> int:
             )
     ok = all(row["compatible"] for row in rows)
     if args.json:
-        print(json.dumps({"ok": ok, "apis": API_VERSIONS, "extensions": rows}, indent=2))
+        print(json.dumps({"ok": ok, "apis": host_apis(), "extensions": rows}, indent=2))
     else:
         for row in rows:
             state = "compatible" if row["compatible"] else "incompatible"

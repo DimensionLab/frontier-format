@@ -32,6 +32,20 @@ framework packages it imports in its `pyproject.toml` dependencies. Those depend
 ranges and API requirements must both pass. Test new framework releases before
 expanding dependency ranges; private imports do not become stable public interfaces.
 
+An extension that imports the Frontier SDK (`frontier`) also states which one, as `sdk`:
+
+```toml
+[api]
+sdk = ">=1.1,<2"
+solvers = ">=1,<2"
+```
+
+The number is `SDK_API` in `frontier/_version.py`, and `frontier/sdk_api.json` lists what came with
+each. State the oldest one your extension works with, and `<2`. It is compared with the code that
+runs, at the installation and at the start of a job, before your extension is imported.
+`python -m frontier_plugins.needs <folder of an unpacked wheel>` answers for a package. A
+Frontier from before `frontier-plugins` 1.9 does not know `sdk` and refuses the extension.
+
 | API             | Entry point group          |
 | --------------- | -------------------------- |
 | `connectors`    | `frontier.connectors`      |

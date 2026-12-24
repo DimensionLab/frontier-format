@@ -8,22 +8,28 @@ store on this machine or from the server, and installs them into a folder for th
     python -m frontier_data.carried prepare --root <cache>
 
 prints that folder as its last line (nothing when the job needs none). The worker puts it on
-the module path before it starts the job. A job for a cloud environment sends the same wheels
+the module path before it starts the job. When the job asks for an extension that needs another
+Frontier SDK than the one here (:mod:`frontier_plugins.needs`; the job's command is in
+``FRONTIER_JOB_COMMAND``), nothing is installed and the reason is the last line of the error. A job for a cloud environment sends the same wheels
 there instead (:func:`frontier_data.remote.client`).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from frontier_plugins import extension_set
+from frontier_plugins import extension_set, needs
+
+#: the command of the job being prepared, as a JSON list; set by the worker
+COMMAND_ENV = "FRONTIER_JOB_COMMAND"
 
 Fetch = Callable[[str, Path], None]
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -86,6 +92,66 @@ def wheels(cache: Path, fetch: Fetch = download) -> list[tuple[str, Path]] | Non
     return [(str(e.digest), wheel(e, cache, fetch)) for e in current.extensions if e.digest]
 
 
+def config_of(argv: Sequence[str]) -> Any:
+    """The config file a command names, parsed; None when it names none that can be read (a
+    config an extension ships is named by its collection instead)."""
+    args = [str(a) for a in argv]
+    path = next((b for a, b in zip(args, args[1:], strict=False) if a == "--config"), "")
+    try:
+        text = Path(path).read_text(encoding="utf-8") if path else ""
+    except (OSError, ValueError):
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    try:
+        import yaml
+
+        return yaml.safe_load(text)
+    except Exception:  # noqa: BLE001 - the job's own program reports a config it cannot read
+        return None
+
+
+def unusable(
+    argv: Sequence[str], cache: Path, fetch: Fetch = download
+) -> tuple[list[str], list[str]]:
+    """The extensions of this job's set that the Frontier code here cannot run, in words:
+    those ``argv`` asks for, and the others."""
+    from importlib import metadata
+
+    current = extension_set.current()
+    if current is None:
+        return [], []
+    names = needs.named(config_of(argv), argv)
+    asked: list[str] = []
+    others: list[str] = []
+    for extension in current.extensions:
+        try:
+            if extension.digest:
+                doc, groups = needs.read_wheel(wheel(extension, cache, fetch))
+                problem = needs.of_manifest(doc)["problem"]
+            else:
+                dist = metadata.distribution(extension.dist)
+                groups = {}
+                for ep in dist.entry_points:
+                    groups.setdefault(ep.group, {})[ep.name] = ep.value
+                problem = needs.of_distribution(dist)["problem"]
+        except (KeyError, ValueError, OSError, metadata.PackageNotFoundError):
+            continue  # what cannot be read is reported when it is installed or loaded
+        if problem:
+            (asked if needs.uses(names, groups) else others).append(problem)
+    return asked, others
+
+
+def job_command() -> list[str]:
+    try:
+        argv = json.loads(os.environ.get(COMMAND_ENV) or "[]")
+    except ValueError:
+        return []
+    return [str(a) for a in argv] if isinstance(argv, list) else []
+
+
 def prepare(root: Path, fetch: Fetch = download) -> Path | None:
     """Install the stored packages of this job together and return the folder to put on the
     module path; None when it has none. The folder is shared by jobs with the same packages."""
@@ -113,6 +179,12 @@ def main() -> int:
     parser.add_argument("--root", type=Path, required=True)
     args = parser.parse_args()
     try:
+        asked, others = unusable(job_command(), args.root / "packages")
+        for problem in others:
+            print(f"Not usable in this job: {problem}", file=sys.stderr)
+        if asked:
+            print(" ".join(asked), file=sys.stderr)
+            return 1
         folder = prepare(args.root)
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"The extensions of this job could not be prepared: {exc}", file=sys.stderr)

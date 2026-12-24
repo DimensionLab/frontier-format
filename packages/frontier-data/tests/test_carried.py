@@ -289,3 +289,84 @@ def test_an_extension_from_git_wins_over_the_copy_in_the_sent_code(tmp_path, mon
     assert sent() == {"acme-here"}
     pinned = [e for e in remote.installed_extensions() if e.startswith("acme")]
     assert pinned == [f"acme-solver @ git+{url}.git@{commit}"]
+
+
+def stating(home: Path, sdk: str) -> dict:
+    """A stored package that states the Frontier SDK it needs and brings a task."""
+    row = keep(home, "acme", "1.0")
+    wheel = home / "extensions" / row["digest"] / row["file"]
+    with zipfile.ZipFile(wheel) as z:
+        files = {n: z.read(n).decode() for n in z.namelist()}
+    files["acme/plugin.toml"] = (
+        f'id = "acme"\nkind = "solver"\nversion = "1.0"\n[api]\nsdk = "{sdk}"\n'
+    )
+    files["acme-1.0.dist-info/entry_points.txt"] += "\n[frontier_train.tasks]\nstudy = acme:run\n"
+    with zipfile.ZipFile(wheel, "w") as z:
+        for name, text in files.items():
+            z.writestr(name, text)
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    wheel.parent.rename(wheel.parent.with_name(digest))
+    return row | {"digest": digest}
+
+
+def ask(root: Path, config: Path) -> subprocess.CompletedProcess:
+    command = [sys.executable, "-m", "frontier_train", "train", "--config", str(config)]
+    return subprocess.run(
+        [sys.executable, "-m", "frontier_data.carried", "prepare", "--root", str(root)],
+        env=os.environ | {carried.COMMAND_ENV: json.dumps(command), "UV_OFFLINE": "1"},
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.skipif(not shutil.which("uv"), reason="installing needs uv")
+def test_a_job_that_asks_for_an_extension_of_a_newer_frontier_ends_at_once(
+    home, tmp_path, monkeypatch
+):
+    use(monkeypatch, stating(home, ">=99"))
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"task": "study"}))
+    done = ask(tmp_path / "a", config)
+    assert done.returncode == 1
+    last = done.stderr.strip().splitlines()[-1]
+    assert last.startswith("acme 1.0: It needs the Frontier SDK >=99, and this environment runs ")
+    assert not list(tmp_path.glob("a/extras-*")), "nothing is installed"
+    # a run that does not ask for it goes on, and its log says so
+    config.write_text(json.dumps({"task": "surface"}))
+    done = ask(tmp_path / "b", config)
+    assert done.returncode == 0, done.stderr
+    assert "Not usable in this job: acme 1.0" in done.stderr
+
+
+def test_a_cloud_job_is_not_sent_when_its_extension_needs_a_newer_frontier(
+    home, tmp_path, monkeypatch
+):
+    use(monkeypatch, stating(home, ">=99"))
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"task": "study"}))
+    asked, others = carried.unusable(["python", "--config", str(config)], tmp_path / "cache")
+    assert len(asked) == 1 and not others
+    use(monkeypatch, stating(tmp_path / "home2", ">=1,<99"))
+    monkeypatch.setenv("FRONTIER_HOME", str(tmp_path / "home2"))
+    assert carried.unusable(["--config", str(config)], tmp_path / "cache") == ([], [])
+
+
+def test_the_machine_says_which_extension_the_command_cannot_have(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    installed(site, "acme", {})
+    (site / "acme-1.0.dist-info/entry_points.txt").write_text(
+        "[frontier.plugins]\nacme = acme\n[frontier_train.tasks]\nstudy = acme:run\n"
+    )
+    (site / "acme").mkdir()
+    (site / "acme/__init__.py").write_text("")
+    (site / "acme/plugin.toml").write_text(
+        'id = "acme"\nkind = "solver"\nversion = "1.0"\n[api]\nsdk = ">=99"\n'
+    )
+    path = f"{site}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    env = {k: v for k, v in os.environ.items() if k != extension_set.ENV} | {"PYTHONPATH": path}
+    config = tmp_path / "config.json"
+    for task, used in (("study", True), ("surface", False)):
+        config.write_text(json.dumps({"task": task}))
+        rows = remote.extensions_in_use(env, ["python", "-m", "x", "--config", str(config)])
+        row = next(r for r in rows if r["id"] == "acme")
+        assert "It needs the Frontier SDK >=99" in row["problem"] and row["asked"] is used

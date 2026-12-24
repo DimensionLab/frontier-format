@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from frontier_plugins import extension_set
+from frontier_plugins import extension_set, needs
 
 
 def _folder(module: str) -> Path | None:
@@ -38,7 +38,7 @@ def _beside(dist: Any, folder: Path) -> bool:
 
 def extensions(distributions: Iterable[Any] | None = None) -> list[dict[str, str]]:
     """``id``, ``dist``, ``version`` and ``path`` of every extension this job may use, as an
-    import would find it, sorted by id."""
+    import would find it, sorted by id; ``problem`` when the code here cannot run it."""
     from importlib import metadata
 
     found: dict[str, list[tuple[Any, Any]]] = {}
@@ -56,17 +56,23 @@ def extensions(distributions: Iterable[Any] | None = None) -> list[dict[str, str
             continue
         # an editable install has its metadata elsewhere: then the first copy names the version
         dist = next((d for d, _ in copies if _beside(d, folder)), copies[0][0])
-        rows.append(
-            {
-                "id": name,
-                "dist": str(dist.metadata["Name"]),
-                "version": str(dist.version),
-                "path": str(folder),
-            }
-        )
+        row = {
+            "id": name,
+            "dist": str(dist.metadata["Name"]),
+            "version": str(dist.version),
+            "path": str(folder),
+        }
+        if problem := needs.of_distribution(dist)["problem"]:
+            row["problem"] = problem
+        rows.append(row)
     return rows
 
 
 def lines(rows: Iterable[dict[str, str]]) -> list[str]:
     """The rows as log lines."""
-    return [f"extension {r['id']} {r['version']} from {r['path']}" for r in rows]
+    out = []
+    for r in rows:
+        out.append(f"extension {r['id']} {r['version']} from {r['path']}")
+        if r.get("problem"):
+            out.append(f"  not usable here: {r['problem']}")
+    return out

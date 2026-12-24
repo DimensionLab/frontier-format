@@ -448,7 +448,11 @@ def execute(
         add, said = limits({**env, OWN: os.environ.get(OWN, "")}, afresh=True)
         env.update(add)
         print(said, flush=True)
-        report = extensions_in_use(env)
+        report = extensions_in_use(env, argv)
+        if refused := [r["problem"] for r in report if r.get("problem") and r.get("asked")]:
+            # said by a process in the tool's place, so the job ends like any that failed
+            # (a runner that gave no result would be started again)
+            argv = [sys.executable, "-c", "import sys; sys.exit(sys.argv[1])", " ".join(refused)]
         (output / EXTENSIONS_FILE).write_text(json.dumps(report, indent=1))
         proc = subprocess.Popen(
             argv,
@@ -526,12 +530,14 @@ def execute(
 EXTENSIONS_FILE = "extensions.json"
 
 
-def extensions_in_use(env: dict[str, str]) -> list[dict[str, str]]:
-    """The extensions a tool started with ``env`` loads, asked from the same Python. A
-    runtime that cannot say (an older ``frontier-plugins``) must not stop the job."""
+def extensions_in_use(env: dict[str, str], argv: Iterable[str] = ()) -> list[dict[str, Any]]:
+    """The extensions a tool started with ``env`` loads, asked from the same Python, with
+    ``problem`` for one its Frontier code cannot run and ``asked`` when ``argv`` names that one.
+    A runtime that cannot say (an older ``frontier-plugins``) must not stop the job."""
     try:
         done = subprocess.run(
-            [sys.executable, "-m", "frontier_data.remote", "extensions", "--json", "[]"],
+            [sys.executable, "-m", "frontier_data.remote", "extensions"]
+            + ["--json", json.dumps(list(argv))],
             env=env,
             capture_output=True,
             text=True,
@@ -543,7 +549,26 @@ def extensions_in_use(env: dict[str, str]) -> list[dict[str, str]]:
     return rows if isinstance(rows, list) else []
 
 
-def _extension_lines(rows: list[dict[str, str]]) -> list[str]:
+def _asked(rows: list[dict[str, Any]], argv: list[str]) -> list[dict[str, Any]]:
+    """Mark the rows with a ``problem`` that a command asks for."""
+    from importlib import metadata
+
+    from frontier_data.carried import config_of
+    from frontier_plugins import needs
+
+    if not any(r.get("problem") for r in rows):
+        return rows
+    names = needs.named(config_of(argv), argv)
+    for row in rows:
+        if row.get("problem"):
+            groups: dict[str, dict[str, str]] = {}
+            for ep in metadata.distribution(row["dist"]).entry_points:
+                groups.setdefault(ep.group, {})[ep.name] = ep.value
+            row["asked"] = needs.uses(names, groups)
+    return rows
+
+
+def _extension_lines(rows: list[dict[str, Any]]) -> list[str]:
     if not rows:
         return []
     from frontier_plugins import loaded
@@ -2202,6 +2227,11 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
             # with: the package sources travel like any other input, once per content.
             packages = None if serverless or connection.get("overlay") is False else code_root()
             if packages is not None:
+                # the code that runs there is the code here: nothing is sent for a run it
+                # cannot do
+                asked, _ = carried.unusable(request["argv"], Path(temporary) / "packages")
+                if asked:
+                    raise ValueError(" ".join(asked))
                 archive = Path(temporary) / "code.tar"
                 payload["code"] = pack_code(packages, archive)
                 if not transport.info(payload["code"])["exists"]:
@@ -2453,7 +2483,8 @@ def main() -> None:
     if args.mode == "extensions":
         from frontier_plugins import loaded
 
-        print(json.dumps(loaded.extensions()), flush=True)
+        rows: list[dict[str, Any]] = [dict(row) for row in loaded.extensions()]
+        print(json.dumps(_asked(rows, [str(a) for a in request])), flush=True)
         return
     if args.mode == "worker":
         # a cancelled job stops its tool and still returns what the tool wrote until then
