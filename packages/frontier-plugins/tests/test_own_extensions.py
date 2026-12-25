@@ -25,7 +25,9 @@ MANIFESTS = [m for m in MANIFESTS if m.parent.name not in CORE]
 #: name -> the number it came with
 SINCE = {
     name: Version(level)
-    for level, names in json.loads((SDK / "sdk_api.json").read_text()).items()
+    for file in (SDK / "sdk_api.json", SDK / "sdk_api_closed.json")
+    if file.is_file()
+    for level, names in json.loads(file.read_text()).items()
     if level != "about"
     for name in names
 }
