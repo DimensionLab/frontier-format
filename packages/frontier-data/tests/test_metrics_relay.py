@@ -207,9 +207,10 @@ def test_the_client_resumes_its_cursor_from_the_job_record(tmp_path, monkeypatch
         "FRONTIER_REMOTE_ENVIRONMENTS",
         json.dumps({"env": {"url": "http://pod", "token": "t", "overlay": False}}),
     )
-    request = {"target": "env", "step": "train", "argv": ["python"], "output": str(output)}
+    argv = ["python", "-m", "frontier_train"]
+    request = {"target": "env", "step": "train", "argv": argv, "output": str(output)}
     # a relay before this one posted record 0..1 of the same job
-    payload = {"protocol": 1, "inputs": [], "output": str(output), "argv": ["python"]}
+    payload = {"protocol": 1, "inputs": [], "output": str(output), "argv": argv}
     payload["step"] = "train"
     import hashlib
 
