@@ -202,6 +202,24 @@ def test_a_command_no_environment_runs_is_refused_before_it_is_sent(tmp_path, mo
     assert not (tmp_path / "out").exists()
 
 
+def test_a_run_without_a_connection_says_why(tmp_path, monkeypatch):
+    from frontier_data import remote
+
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"env_1": {"refused": "the compute environment env_1 is terminated"}}),
+    )
+    request = {
+        "target": "env_1",
+        "step": "train",
+        "argv": ["python", "-m", "frontier_train", "train"],
+        "output": str(tmp_path / "out"),
+        "context": [],
+    }
+    with pytest.raises(ValueError, match="env_1 is terminated. Start it again"):
+        remote.client(request)
+
+
 def test_client_rides_out_a_proxy_5xx_and_fails_on_a_client_error(tmp_path, monkeypatch):
     import httpx
 

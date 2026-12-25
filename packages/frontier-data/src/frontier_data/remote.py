@@ -2131,6 +2131,8 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
         raise ValueError(
             "Remote credentials unavailable; use a trusted worker and a ready environment"
         )
+    if why := connection.get("refused"):
+        raise ValueError(f"The run did not get to its machine: {why}. Start it again.")
     # said before anything is sent: refused there, the job would be started again and again
     if refused := unsupported_tool(request["argv"]):
         raise ValueError(refused)
