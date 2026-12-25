@@ -183,6 +183,25 @@ def test_client_synchronizes_before_returning_and_cancels_on_signal(tmp_path, mo
     assert cancelled == ["remote-job-1"]
 
 
+def test_a_command_no_environment_runs_is_refused_before_it_is_sent(tmp_path, monkeypatch):
+    from frontier_data import remote
+
+    monkeypatch.setenv(
+        "FRONTIER_REMOTE_ENVIRONMENTS",
+        json.dumps({"env_1": {"url": "http://127.0.0.1:9", "token": "t"}}),  # nobody answers
+    )
+    request = {
+        "target": "env_1",
+        "step": "study",
+        "argv": ["python", "-m", "acme_study.tables", "--out", str(tmp_path / "out")],
+        "output": str(tmp_path / "out"),
+        "context": [],
+    }
+    with pytest.raises(ValueError, match="does not run 'acme_study.tables'.*with `task:"):
+        remote.client(request)
+    assert not (tmp_path / "out").exists()
+
+
 def test_client_rides_out_a_proxy_5xx_and_fails_on_a_client_error(tmp_path, monkeypatch):
     import httpx
 

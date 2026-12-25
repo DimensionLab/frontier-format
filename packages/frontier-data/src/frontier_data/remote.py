@@ -23,7 +23,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -426,8 +426,8 @@ def execute(
         }
         argv = replace(request["argv"], mappings)
         argv[0] = sys.executable
-        if len(argv) < 3 or argv[1] != "-m" or argv[2] not in REMOTE_TOOLS:
-            raise ValueError("Unsupported remote tool")
+        if refused := unsupported_tool(argv):
+            raise ValueError(refused)
         env = {
             k: v
             for k, v in os.environ.items()
@@ -598,6 +598,19 @@ REMOTE_TOOLS = frozenset(
         "frontier_showcase.pipeline",
     }
 )
+
+
+def unsupported_tool(argv: Sequence[str]) -> str | None:
+    """Why an environment does not run this command, or None when it does."""
+    if len(argv) >= 3 and argv[1] == "-m" and argv[2] in REMOTE_TOOLS:
+        return None
+    named = argv[2] if len(argv) >= 3 and argv[1] == "-m" else " ".join(argv[:3])
+    return (
+        f"An environment does not run {named!r}. It runs these modules: "
+        f"{', '.join(sorted(REMOTE_TOOLS))}. An extension's own work is started as a task: "
+        "`python -m frontier_train train --config <file>` with `task: <its task>`."
+    )
+
 
 #: Optional libraries an environment can add to its runtime, by name. The names are fixed
 #: here so that a request cannot make the runtime install an arbitrary package.
@@ -2118,6 +2131,9 @@ def client(request: dict[str, Any], metrics: Any = None) -> int:
         raise ValueError(
             "Remote credentials unavailable; use a trusted worker and a ready environment"
         )
+    # said before anything is sent: refused there, the job would be started again and again
+    if refused := unsupported_tool(request["argv"]):
+        raise ValueError(refused)
     serverless = connection["url"].startswith("https://api.runpod.ai/v2/")
     if serverless and request["argv"][1:4] != ["-m", "frontier_train", "infer"]:
         raise ValueError(

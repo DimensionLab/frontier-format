@@ -10,8 +10,9 @@ store on this machine or from the server, and installs them into a folder for th
 prints that folder as its last line (nothing when the job needs none). The worker puts it on
 the module path before it starts the job. When the job asks for an extension that needs another
 Frontier SDK than the one here (:mod:`frontier_plugins.needs`; the job's command is in
-``FRONTIER_JOB_COMMAND``), nothing is installed and the reason is the last line of the error. A job for a cloud environment sends the same wheels
-there instead (:func:`frontier_data.remote.client`).
+``FRONTIER_JOB_COMMAND``), nothing is installed and the reason is the last line of the error. A
+job for a cloud environment sends the same wheels there instead
+(:func:`frontier_data.remote.client`).
 """
 
 from __future__ import annotations
