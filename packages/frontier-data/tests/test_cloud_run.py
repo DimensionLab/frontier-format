@@ -223,6 +223,29 @@ def test_a_stopped_run_keeps_its_files_and_ends_killed(tmp_path, monkeypatch):
     assert "stopped" in closed["summary"]["error"]
 
 
+def test_a_model_package_gets_the_name_the_registry_reads(tmp_path):
+    import tarfile
+
+    output = tmp_path / "output"
+    package = output / "package"
+    (package / "solver" / "__pycache__").mkdir(parents=True)
+    (package / "model.json").write_text("{}")
+    (package / "solver" / "run.py").write_text("")
+    (package / "solver" / "__pycache__" / "run.cpython-312.pyc").write_bytes(b"")
+    for name, first in (("chain-0.1a2b.tar", "model.json"), ("case0.tar", "points.0")):
+        with tarfile.open(output / name, "w") as tar:
+            tar.add(package / "model.json", arcname=first)
+            tar.add(package / "solver" / "run.py", arcname="solver/run.py")
+    (output / "broken.tar").write_bytes(b"no archive")
+    assert sorted(name for _, name in cloud_run.result_files(output)) == [
+        "broken.tar",
+        "case0.tar",
+        "model/chain-0.1a2b.tar",
+        "package/model.json",
+        "package/solver/run.py",
+    ]
+
+
 def test_a_rollout_store_travels_as_its_archive_and_the_index_comes_last(tmp_path):
     import threading
 

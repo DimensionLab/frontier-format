@@ -19,6 +19,7 @@ import contextlib
 import json
 import os
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -72,16 +73,35 @@ def _summary(
     return summary
 
 
+def _is_model_package(path: Path) -> bool:
+    """Whether an archive is a model package: ``frontier_deploy`` writes its manifest first."""
+    if path.suffix != ".tar":
+        return False
+    try:
+        with tarfile.open(path) as tar:
+            first = tar.next()
+    except (tarfile.TarError, OSError):
+        return False
+    return first is not None and first.name == "model.json"
+
+
 def result_files(output: Path) -> list[tuple[Path, str]]:
     """The files of a run's output to attach, under their names in the run. A directory
     that was also packed beside itself (``case.zarr`` next to ``case.zarr.tar``, the form
-    viewers read) travels as its archive only: a rollout store holds thousands of files."""
+    viewers read) travels as its archive only: a rollout store holds thousands of files. A
+    model package is attached under ``model/``, where the model registry looks for it: the
+    trainer logs it there itself only when it can reach the server, which an environment
+    cannot."""
     packed = {path.with_suffix("") for path in output.rglob("*.tar") if path.is_file()}
     return [
-        (path, str(path.relative_to(output)))
+        (
+            path,
+            f"model/{path.name}" if _is_model_package(path) else str(path.relative_to(output)),
+        )
         for path in sorted(output.rglob("*"))
         if path.is_file()
         and path.name != ".remote-job.json"
+        and "__pycache__" not in path.parts
         and not any(parent in packed for parent in path.parents)
     ]
 
